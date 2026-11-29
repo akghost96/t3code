@@ -475,6 +475,10 @@
       "types": "./src/state/contextWindow.ts",
       "default": "./src/state/contextWindow.ts"
     },
+    "./state/turn-throughput": {
+      "types": "./src/state/turnThroughput.ts",
+      "default": "./src/state/turnThroughput.ts"
+    },
     "./state/thread-subagents": {
       "types": "./src/state/threadSubagents.ts",
       "default": "./src/state/threadSubagents.ts"

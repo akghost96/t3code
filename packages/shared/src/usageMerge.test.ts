@@ -706,4 +706,63 @@ describe("mergeUsage", () => {
     expect(merged.sessions).toBe(1);
     expect(merged.providers[0]?.sessions).toBe(1);
   });
+
+  it("merges bucket throughput across providers, models, and days", () => {
+    const merged = mergeUsage(
+      [
+        environment(
+          "env-a",
+          summary(
+            [
+              bucket({
+                day: "2026-08-06" as UsageDay,
+                provider: "claude",
+                model: "claude-sonnet-4-6",
+                throughput: {
+                  prefillTokens: 3000,
+                  prefillDurationMs: 1500,
+                  decodeTokens: 120,
+                  decodeDurationMs: 2000,
+                  timedRecords: 2,
+                },
+              }),
+              bucket({
+                day: "2026-08-07" as UsageDay,
+                provider: "claude",
+                model: "claude-sonnet-4-6",
+                throughput: {
+                  prefillTokens: 1000,
+                  prefillDurationMs: 500,
+                  decodeTokens: 80,
+                  decodeDurationMs: 1000,
+                  timedRecords: 1,
+                },
+              }),
+            ],
+            [
+              {
+                provider: "claude",
+                hostId: "mac",
+                homePath: "/a/.claude",
+                distinctSessions: 2,
+              },
+            ],
+          ),
+        ),
+      ],
+      USAGE_CONTRACT_VERSION,
+    );
+
+    expect(merged.throughput).toEqual({
+      prefillTokens: 4000,
+      prefillDurationMs: 2000,
+      decodeTokens: 200,
+      decodeDurationMs: 3000,
+      timedRecords: 3,
+    });
+    expect(merged.providers[0]?.throughput).toEqual(merged.throughput);
+    expect(merged.models[0]?.throughput).toEqual(merged.throughput);
+    expect(merged.daily[0]?.throughput?.timedRecords).toBe(2);
+    expect(merged.daily[1]?.byProvider.get("claude")?.throughput?.decodeTokens).toBe(80);
+  });
 });

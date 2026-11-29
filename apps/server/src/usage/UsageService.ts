@@ -47,6 +47,7 @@ import {
   usageTimestampFilter,
   UsageAggregator,
 } from "./usageAggregation.ts";
+import * as TurnThroughputHistory from "./TurnThroughputHistory.ts";
 import {
   createOverrideRateTable,
   isUnlistedModel,
@@ -197,6 +198,7 @@ export const make = Effect.gen(function* () {
       return id;
     });
   const hostname = yield* HostProcess.Hostname;
+  const turnThroughputHistory = yield* TurnThroughputHistory.TurnThroughputHistory;
   const readerContext = yield* Effect.context<BuiltInUsageReadersEnv>();
 
   const fileCache: ScanCache = new Map();
@@ -1222,6 +1224,35 @@ export const make = Effect.gen(function* () {
           Effect.logWarning("failed to read settings before pruning the usage cache", { cause }),
         ),
       );
+
+    const fallbackSourceByProvider = new Map<UsageProviderKind, string>();
+    for (const source of sources) {
+      if (
+        source.status !== "missing" &&
+        !fallbackSourceByProvider.has(source.fingerprint.provider)
+      ) {
+        fallbackSourceByProvider.set(
+          source.fingerprint.provider,
+          source.fingerprint.resolvedHomePath,
+        );
+      }
+    }
+    const throughputRecords = yield* turnThroughputHistory
+      .readWindow({
+        sinceIso: DateTime.formatIso(DateTime.makeUnsafe(Math.max(0, windowStartMs))),
+        untilIso: DateTime.formatIso(DateTime.makeUnsafe(windowEndMs)),
+      })
+      .pipe(
+        Effect.catchTags({
+          TurnThroughputHistoryReadError: (error) =>
+            Effect.logWarning("failed to read turn throughput history for usage summary", {
+              error,
+            }).pipe(Effect.as([] as const)),
+        }),
+      );
+    for (const record of throughputRecords) {
+      aggregator.addTurnThroughput(record, fallbackSourceByProvider.get(record.provider));
+    }
 
     const aggregated = aggregator.finish();
     const readAt = yield* DateTime.now;

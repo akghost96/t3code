@@ -1,4 +1,5 @@
 import type { UsageTokenTotals } from "@t3tools/contracts";
+import { computeThroughputRates } from "@t3tools/shared/tokenThroughput";
 import {
   isModelCostUnknown,
   type CategoryCost,
@@ -13,6 +14,16 @@ import type { ShareSegment } from "./UsageShareBar";
 export function sortModelsByTokens(models: readonly ModelTotals[]) {
   return models.toSorted(
     (left, right) => right.totalTokens - left.totalTokens || right.costUsd - left.costUsd,
+  );
+}
+
+export function sortModelsBySpeed(models: readonly ModelTotals[]) {
+  const score = (model: ModelTotals) => {
+    const rates = computeThroughputRates(model.throughput);
+    return rates.decodeTokPerSec ?? rates.prefillTokPerSec ?? -1;
+  };
+  return models.toSorted(
+    (left, right) => score(right) - score(left) || right.totalTokens - left.totalTokens,
   );
 }
 

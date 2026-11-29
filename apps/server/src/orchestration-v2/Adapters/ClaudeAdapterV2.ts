@@ -33,9 +33,14 @@ import {
   claudeLedgerDelta,
   claudeModelLedger,
   claudeReportedContextWindows,
+  createClaudeTurnThroughputState,
+  finalizeClaudeTurnThroughput,
   normalizeClaudeTurnTokenUsage,
+  recordClaudeSteeredResultTiming,
+  recordClaudeStreamEventTiming,
   type ClaudeLedgerUsage,
   type ClaudeModelLedger,
+  type ClaudeTurnThroughputState,
 } from "../../provider/ClaudeTurnTokenUsage.ts";
 import { toMcpElicitationResponse } from "../../provider/CodexMcpElicitation.ts";
 import {
@@ -5755,6 +5760,7 @@ interface ActiveClaudeTurnContext {
   nativeSessionTitle: string | null;
   // Steers end segments whose usage is excluded from the final result; bill them too, oldest first.
   readonly steeredSegmentUsage: Array<SDKResultMessage["usage"]>;
+  readonly throughput: ClaudeTurnThroughputState;
   // Set as finalization starts: a steer admitted later would stay pending
   // forever, so it fails and the orchestrator follows up instead.
   steersClosed: boolean;
@@ -10261,6 +10267,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             assistant.fallbackText = "";
           }
           context.steeredSegmentUsage.push(context.heldResult.usage);
+          recordClaudeSteeredResultTiming(context.throughput, context.heldResult);
           context.steeredLedgerUsage = addClaudeLedgerUsage(
             context.steeredLedgerUsage,
             resultLedgerUsage.get(context.heldResult),
@@ -10579,6 +10586,28 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   failure: null,
                   threadDisposition,
                 };
+          const turnTokenUsage = normalizeClaudeTurnTokenUsage(
+            input.result,
+            input.context.subagentsByTaskId.size > 0 || input.context.subagentsByToolUseId.size > 0,
+            input.status,
+            input.context.steeredSegmentUsage,
+            {
+              rootModels: input.context.rootModels,
+              ...(input.result === undefined
+                ? {}
+                : {
+                    ledger: addClaudeLedgerUsage(
+                      input.context.steeredLedgerUsage,
+                      resultLedgerUsage.get(input.result),
+                    ),
+                  }),
+            },
+          );
+          const throughput = finalizeClaudeTurnThroughput(
+            input.context.throughput,
+            turnTokenUsage,
+            input.result,
+          );
           yield* Effect.all(
             [
               emitProviderEvent({
@@ -10590,24 +10619,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     status: input.status,
                     completedAt: input.completedAt,
                   }),
-                  turnTokenUsage: normalizeClaudeTurnTokenUsage(
-                    input.result,
-                    input.context.subagentsByTaskId.size > 0 ||
-                      input.context.subagentsByToolUseId.size > 0,
-                    input.status,
-                    input.context.steeredSegmentUsage,
-                    {
-                      rootModels: input.context.rootModels,
-                      ...(input.result === undefined
-                        ? {}
-                        : {
-                            ledger: addClaudeLedgerUsage(
-                              input.context.steeredLedgerUsage,
-                              resultLedgerUsage.get(input.result),
-                            ),
-                          }),
-                    },
-                  ),
+                  turnTokenUsage,
+                  ...(throughput === undefined ? {} : { throughput }),
                 },
               }),
               // Emit the roster before root settlement so writeFinalRunEvents preserves it.
@@ -11937,6 +11950,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           yield* trackClaudeGoal({ nativeThreadId: liveQuery.nativeThreadId, context, message });
 
           if (message.type === "stream_event" && !message.parent_tool_use_id) {
+            recordClaudeStreamEventTiming(
+              context.throughput,
+              message,
+              DateTime.toEpochMillis(yield* DateTime.now),
+            );
             const event = message.event;
             const reasoning = context.reasoning;
             if (event.type === "message_start") {
@@ -13129,6 +13147,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 });
               }
               context.steeredSegmentUsage.push(message.usage);
+              recordClaudeSteeredResultTiming(context.throughput, message);
               context.steeredLedgerUsage = addClaudeLedgerUsage(
                 context.steeredLedgerUsage,
                 resultLedgerUsage.get(message),
@@ -14871,6 +14890,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               compactionFailure: null,
               nativeSessionTitle: null,
               steeredSegmentUsage: [],
+              throughput: createClaudeTurnThroughputState(),
               steersClosed: false,
               steeredLedgerUsage: { inputTokens: 0, outputTokens: 0 },
               rootModels: new Set(),

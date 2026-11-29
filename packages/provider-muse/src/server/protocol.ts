@@ -141,6 +141,7 @@ export const MuseTokenUsageEvent = Schema.Struct({
   turnId: NonEmptyString,
   promptTokens: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   usage: MuseUsage,
+  durationMs: Schema.optional(Schema.Finite),
 });
 export const MuseContextUsage = Schema.Struct({
   usedTokens: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
@@ -153,6 +154,8 @@ export const MuseTurnCompleted = Schema.Struct({
   turnId: NonEmptyString,
   terminal: NonEmptyString,
   reason: Schema.optional(Schema.String),
+  durationMs: Schema.optional(Schema.Finite),
+  timeToFirstTokenMs: Schema.optional(Schema.Finite),
   error: Schema.optional(
     Schema.Struct({
       message: Schema.String,

@@ -85,6 +85,18 @@ export const TurnTokenUsage = Schema.Union([
 ]);
 export type TurnTokenUsage = typeof TurnTokenUsage.Type;
 
+export const TokenThroughputSource = Schema.Literals(["native", "observed"]);
+export type TokenThroughputSource = typeof TokenThroughputSource.Type;
+
+export const TurnThroughput = Schema.Struct({
+  prefillTokens: Schema.optional(NonNegativeInt),
+  prefillDurationMs: Schema.optional(PositiveInt),
+  decodeTokens: Schema.optional(NonNegativeInt),
+  decodeDurationMs: Schema.optional(PositiveInt),
+  timingSource: Schema.optional(TokenThroughputSource),
+});
+export type TurnThroughput = typeof TurnThroughput.Type;
+
 export const ToolActivitySurface = Schema.Literals(["browser", "computer"]);
 export type ToolActivitySurface = typeof ToolActivitySurface.Type;
 

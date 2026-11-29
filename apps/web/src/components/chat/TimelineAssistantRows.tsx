@@ -1,8 +1,10 @@
 import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
+import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
+import { computeThroughputRates, formatTokensPerSecond } from "@t3tools/shared/tokenThroughput";
 import { MessageId, type TurnItemId } from "@t3tools/contracts";
 import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
 import { agentWorkingDirectories } from "@t3tools/client-runtime/workspace-basename-lookup";
-import { T, useGT, useMessages } from "gt-react";
+import { T, useGT, useLocale, useMessages } from "gt-react";
 import { use, useState } from "react";
 import { type ChatMessage } from "../../types";
 import ChatMarkdown from "../ChatMarkdown";
@@ -20,6 +22,7 @@ import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
 import { cn } from "~/lib/utils";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
 import { readThreadTurnItems } from "../../state/entities";
+import { useAssistantTurnThroughput } from "../../state/turnThroughput";
 import { useV2ItemSupport } from "../../state/v2ItemSupport";
 import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
 import { MESSAGE_HEADING_LEVEL, MessageAuthorHeading } from "./TimelineRowParts";
@@ -195,6 +198,84 @@ export function AssistantMetaTimelineRow({
   );
 }
 
+function AssistantThroughputMeta({
+  projectedItem,
+}: {
+  readonly projectedItem: NonNullable<Extract<TimelineRow, { kind: "message" }>["projectedItem"]>;
+}) {
+  const ctx = use(TimelineRowCtx);
+  const gt = useGT();
+  const locale = useLocale();
+  const m = useMessages();
+  const throughput = useAssistantTurnThroughput(
+    ctx.threadRef === null
+      ? null
+      : {
+          environmentId: ctx.activeThreadEnvironmentId,
+          sourceThreadId: projectedItem.sourceThreadId,
+          providerTurnId: projectedItem.item.providerTurnId,
+          runId: projectedItem.item.runId,
+        },
+  );
+  const { prefillTokPerSec, decodeTokPerSec } = computeThroughputRates(throughput);
+  if (throughput === null || (prefillTokPerSec === null && decodeTokPerSec === null)) {
+    return null;
+  }
+
+  const label =
+    prefillTokPerSec !== null && decodeTokPerSec !== null
+      ? gt("Prefill {prefill} · Decode {decode}", {
+          prefill: formatTokensPerSecond(prefillTokPerSec),
+          decode: formatTokensPerSecond(decodeTokPerSec),
+        })
+      : prefillTokPerSec !== null
+        ? gt("Prefill {prefill}", { prefill: formatTokensPerSecond(prefillTokPerSec) })
+        : gt("Decode {decode}", { decode: formatTokensPerSecond(decodeTokPerSec!) });
+
+  const tooltip = (
+    <span className="flex flex-col gap-0.5 text-left">
+      {prefillTokPerSec !== null &&
+      throughput.prefillTokens !== undefined &&
+      throughput.prefillDurationMs !== undefined ? (
+        <span>
+          {gt("Prefill: {rate} ({tokens} tok in {duration})", {
+            rate: formatTokensPerSecond(prefillTokPerSec),
+            tokens: throughput.prefillTokens.toLocaleString(locale),
+            duration: formatDuration(throughput.prefillDurationMs, m),
+          })}
+        </span>
+      ) : null}
+      {decodeTokPerSec !== null &&
+      throughput.decodeTokens !== undefined &&
+      throughput.decodeDurationMs !== undefined ? (
+        <span>
+          {gt("Decode: {rate} ({tokens} tok in {duration})", {
+            rate: formatTokensPerSecond(decodeTokPerSec),
+            tokens: throughput.decodeTokens.toLocaleString(locale),
+            duration: formatDuration(throughput.decodeDurationMs, m),
+          })}
+        </span>
+      ) : null}
+      {throughput.timingSource !== undefined ? (
+        <span className="text-muted-foreground">
+          {throughput.timingSource === "native"
+            ? gt("Provider-reported timing")
+            : gt("Observed stream timing")}
+        </span>
+      ) : null}
+    </span>
+  );
+
+  return (
+    <SharedTooltipTrigger
+      render={<p className="ml-auto text-muted-foreground/80 text-xs tabular-nums" />}
+      label={tooltip}
+    >
+      {label}
+    </SharedTooltipTrigger>
+  );
+}
+
 function AssistantMessageMeta({
   className,
   projectedItem,
@@ -214,37 +295,47 @@ function AssistantMessageMeta({
   const m = useMessages();
 
   return (
-    <div
-      className={cn(
-        "flex items-center gap-2 text-xs tabular-nums transition-opacity duration-200",
-        alwaysVisible
-          ? "opacity-100"
-          : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100",
-        className,
-      )}
-    >
-      {projectedItem && projectedItem.item.status !== "completed" ? (
-        <AssistantStatusBadge status={projectedItem.item.status} />
-      ) : null}
-      <AssistantCopyButton
-        message={message}
-        showCopyButton={showCopyButton}
-        streaming={copyStreaming}
-      />
-      {projectedItem?.item.type === "assistant_message" ? (
-        <AssistantForkButton projectedItem={projectedItem} />
-      ) : null}
+    <div className={cn("flex flex-wrap items-center gap-2 text-xs tabular-nums", className)}>
+      <div
+        className={cn(
+          "flex items-center gap-2 transition-opacity duration-200",
+          alwaysVisible
+            ? "opacity-100"
+            : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100",
+        )}
+      >
+        {projectedItem && projectedItem.item.status !== "completed" ? (
+          <AssistantStatusBadge status={projectedItem.item.status} />
+        ) : null}
+        <AssistantCopyButton
+          message={message}
+          showCopyButton={showCopyButton}
+          streaming={copyStreaming}
+        />
+        {projectedItem?.item.type === "assistant_message" ? (
+          <AssistantForkButton projectedItem={projectedItem} />
+        ) : null}
+        {!message.streaming && projectedItem ? (
+          <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
+        ) : null}
+        {!message.streaming && (
+          <SharedTooltipTrigger
+            render={<p className="text-muted-foreground text-xs tabular-nums" />}
+            label={formatChatTimestampTooltip(message.updatedAt, ctx.timestampFormat, m)}
+          >
+            {formatDayAwareTimestamp(
+              message.updatedAt,
+              ctx.timestampFormat,
+              undefined,
+              undefined,
+              m,
+            )}
+          </SharedTooltipTrigger>
+        )}
+      </div>
       {!message.streaming && projectedItem ? (
-        <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
+        <AssistantThroughputMeta projectedItem={projectedItem} />
       ) : null}
-      {!message.streaming && (
-        <SharedTooltipTrigger
-          render={<p className="text-muted-foreground text-xs tabular-nums" />}
-          label={formatChatTimestampTooltip(message.updatedAt, ctx.timestampFormat, m)}
-        >
-          {formatDayAwareTimestamp(message.updatedAt, ctx.timestampFormat, undefined, undefined, m)}
-        </SharedTooltipTrigger>
-      )}
     </div>
   );
 }

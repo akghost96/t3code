@@ -1,4 +1,5 @@
 import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
+import { makeTurnThroughputTracker } from "./turnThroughputTracker.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   isDelegatedAppThread,
@@ -1311,6 +1312,10 @@ export const layer: Layer.Layer<
         const childSnapshotPendingWork = new Set<ProviderThreadId>();
         let rootTurnOwnershipChecked = false;
         const assistantStreaming = makeAssistantStreamingFilter(responseStreamingMode);
+        const throughputTracker = makeTurnThroughputTracker({
+          providerThreadId: input.providerThread.id,
+          contextUsage: input.providerThread.contextUsage ?? null,
+        });
         // Set when ingestion ends or finalization settles the run's open items, which a later
         // streaming snapshot must not reopen.
         let idleFlushClosed = false;
@@ -1927,13 +1932,15 @@ export const layer: Layer.Layer<
           yield* scheduleIdleFlush;
         });
         const ingestEvent = Effect.fnUntraced(function* ({
-          event,
+          event: rawEvent,
           accepted,
         }: {
           event: ProviderAdapter.ProviderAdapterV2Event;
           accepted: boolean;
         }) {
           if (!accepted) return;
+          const observedNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          const event = throughputTracker.observe(rawEvent, observedNowMs);
           if (
             event.type === "provider_turn.updated" &&
             event.providerTurn.runAttemptId === input.attempt.id &&
@@ -1942,10 +1949,7 @@ export const layer: Layer.Layer<
             yield* Ref.set(latestRootProviderTurn, event.providerTurn);
           }
           let storedEventCount = 0;
-          const deliveredEvent = assistantStreaming.filter(
-            event,
-            DateTime.toEpochMillis(yield* DateTime.now),
-          );
+          const deliveredEvent = assistantStreaming.filter(event, observedNowMs);
           const startedRootTurn =
             event.type === "provider_turn.updated" &&
             event.providerTurn.runAttemptId === input.attempt.id &&

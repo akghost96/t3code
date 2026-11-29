@@ -51,6 +51,15 @@ export const UsageCategoryCost = Schema.Struct({
 });
 export type UsageCategoryCost = typeof UsageCategoryCost.Type;
 
+export const UsageThroughputTotals = Schema.Struct({
+  prefillTokens: NonNegativeInt,
+  prefillDurationMs: NonNegativeInt,
+  decodeTokens: NonNegativeInt,
+  decodeDurationMs: NonNegativeInt,
+  timedRecords: NonNegativeInt,
+});
+export type UsageThroughputTotals = typeof UsageThroughputTotals.Type;
+
 export const UsageBucket = Schema.Struct({
   day: UsageDay,
   hourStart: Schema.optional(TrimmedNonEmptyString),
@@ -64,6 +73,7 @@ export const UsageBucket = Schema.Struct({
   fastCostUsd: Schema.optional(Schema.Number),
   ultrafastCostUsd: Schema.optional(Schema.Number),
   speedPremiumUsd: Schema.optional(Schema.Number),
+  throughput: Schema.optional(UsageThroughputTotals),
   costSource: UsageCostSource,
   records: NonNegativeInt,
   unpricedRecords: NonNegativeInt,

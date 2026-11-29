@@ -8,6 +8,7 @@ import {
 } from "../../provider/CodexThreadRevert.ts";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
+import { buildTurnThroughput } from "@t3tools/shared/tokenThroughput";
 import {
   mcpToolPresentation,
   type McpToolPresentation,
@@ -2857,6 +2858,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }).pipe(Effect.withSpan("CodexAdapterV2.completeProviderRetry"));
         });
 
+        const codexTurnTiming = new Map<
+          string,
+          { readonly startedAtMs: number; firstDeltaMs: number | null; lastDeltaMs: number | null }
+        >();
+        const recordCodexDeltaTiming = (turnId: string, nowMs: number) => {
+          const timing = codexTurnTiming.get(turnId);
+          if (timing === undefined) return;
+          if (timing.firstDeltaMs === null) timing.firstDeltaMs = nowMs;
+          timing.lastDeltaMs = nowMs;
+        };
+
         const registerRootTurn = Effect.fn("CodexAdapterV2.registerRootTurn")(function* (input: {
           readonly turnInput: ProviderAdapter.ProviderAdapterV2TurnInput;
           readonly hasPrompt?: boolean;
@@ -2867,6 +2879,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           const existing = (yield* Ref.get(activeTurns)).get(input.nativeTurnId);
           if (existing !== undefined) {
             return existing;
+          }
+          if (!codexTurnTiming.has(input.nativeTurnId)) {
+            codexTurnTiming.set(input.nativeTurnId, {
+              startedAtMs: DateTime.toEpochMillis(yield* DateTime.now),
+              firstDeltaMs: null,
+              lastDeltaMs: null,
+            });
           }
           const openingNativeThreadId = input.turnInput.providerThread.nativeThreadRef?.nativeId;
           if (openingNativeThreadId != null && startingMcpServers.delete(openingNativeThreadId)) {
@@ -4363,7 +4382,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         ) {
           const context = yield* awaitActiveTurn(payload.turnId);
           if (context === undefined || payload.delta.length === 0) return;
-          yield* completeProviderRetry(context, yield* DateTime.now);
+          const now = yield* DateTime.now;
+          recordCodexDeltaTiming(payload.turnId, DateTime.toEpochMillis(now));
+          yield* completeProviderRetry(context, now);
           const itemId = reasoningPartKey(payload.turnId, payload.itemId, stream, index);
           // Reserve positions before delayed flushes so later tools stay after them.
           yield* resolveItemOrdinal(context, itemId);
@@ -5357,7 +5378,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           Effect.gen(function* () {
             const context = (yield* Ref.get(activeTurns)).get(payload.turnId);
             if (context !== undefined) {
-              yield* completeProviderRetry(context, yield* DateTime.now);
+              const now = yield* DateTime.now;
+              if (payload.delta.length > 0) {
+                recordCodexDeltaTiming(payload.turnId, DateTime.toEpochMillis(now));
+              }
+              yield* completeProviderRetry(context, now);
             }
             yield* agentMessageDeltas.append({
               turnId: payload.turnId,
@@ -7382,6 +7407,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           readonly status: OrchestrationV2ProviderTurn["status"];
           readonly completedAt: DateTime.Utc;
           readonly promptDropped?: true;
+          readonly nativeDurationMs?: number;
+          readonly hadToolItems?: boolean;
           readonly failureMessage?: string;
           readonly failureErrorInfo?: CodexErrorInfo;
           readonly continueRun?: boolean;
@@ -7483,6 +7510,46 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 (goalsByNativeThread.get(nativeThreadId)?.status === "active" ||
                   (activation !== undefined && !activation.stopped));
               const executedModel = reportedTurnModel(nativeThreadId ?? "", input.nativeTurnId);
+              const turnTokenUsage = completeCodexTurnTokenUsage(
+                usageStateForThread(
+                  input.context.providerThread.nativeThreadRef?.nativeId ??
+                    String(input.context.providerThread.id),
+                ),
+                input.nativeTurnId,
+                input.status === "completed",
+                executedModel,
+              );
+              const deltaTiming = codexTurnTiming.get(input.nativeTurnId);
+              codexTurnTiming.delete(input.nativeTurnId);
+              // Multi-tool Codex turns fall back to RunExecutionService's tool-pause-aware tracker.
+              const throughput =
+                input.hadToolItems !== true &&
+                deltaTiming !== undefined &&
+                deltaTiming.firstDeltaMs !== null &&
+                turnTokenUsage.usageStatus !== "unavailable"
+                  ? (() => {
+                      const prefillDurationMs = Math.max(
+                        0,
+                        deltaTiming.firstDeltaMs - deltaTiming.startedAtMs,
+                      );
+                      const useNativeDecode =
+                        input.nativeDurationMs !== undefined &&
+                        input.nativeDurationMs > prefillDurationMs;
+                      const decodeDurationMs = useNativeDecode
+                        ? input.nativeDurationMs! - prefillDurationMs
+                        : deltaTiming.lastDeltaMs !== null &&
+                            deltaTiming.lastDeltaMs > deltaTiming.firstDeltaMs
+                          ? deltaTiming.lastDeltaMs - deltaTiming.firstDeltaMs
+                          : undefined;
+                      return buildTurnThroughput({
+                        prefillTokens: turnTokenUsage.inputTokens,
+                        prefillDurationMs: prefillDurationMs > 0 ? prefillDurationMs : undefined,
+                        decodeTokens: turnTokenUsage.outputTokens,
+                        decodeDurationMs,
+                        timingSource: useNativeDecode ? "native" : "observed",
+                      });
+                    })()
+                  : undefined;
               const completedTurn: OrchestrationV2ProviderTurn = {
                 id: input.context.providerTurnId,
                 providerThreadId: input.context.providerThread.id,
@@ -7499,15 +7566,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 startedAt: input.context.startedAt,
                 completedAt: input.completedAt,
                 ...(input.promptDropped === true ? { promptDropped: true } : {}),
-                turnTokenUsage: completeCodexTurnTokenUsage(
-                  usageStateForThread(
-                    input.context.providerThread.nativeThreadRef?.nativeId ??
-                      String(input.context.providerThread.id),
-                  ),
-                  input.nativeTurnId,
-                  input.status === "completed",
-                  executedModel,
-                ),
+                turnTokenUsage,
+                ...(throughput === undefined ? {} : { throughput }),
                 ...(executedModel === undefined ? {} : { model: executedModel }),
               };
               if (!holdsForGoal) {
@@ -7972,12 +8032,28 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               nativeStatus === "interrupted" &&
               context.promptPending === true &&
               !payload.turn.items.some((item) => item.type === "userMessage");
+            const hadToolItems = payload.turn.items.some(
+              (item) =>
+                item.type === "commandExecution" ||
+                item.type === "mcpToolCall" ||
+                item.type === "dynamicToolCall" ||
+                item.type === "fileChange" ||
+                item.type === "webSearch",
+            );
+            const nativeDurationMs =
+              typeof payload.turn.durationMs === "number" &&
+              Number.isFinite(payload.turn.durationMs) &&
+              payload.turn.durationMs > 0
+                ? payload.turn.durationMs
+                : undefined;
             const terminal = {
               context,
               nativeTurnId: payload.turn.id,
               status,
               completedAt: codexTimestamp(payload.turn.completedAt),
               ...(promptDropped ? { promptDropped: true as const } : {}),
+              ...(nativeDurationMs === undefined ? {} : { nativeDurationMs }),
+              ...(hadToolItems ? { hadToolItems: true } : {}),
               ...(payload.turn.error?.message === undefined
                 ? {}
                 : {

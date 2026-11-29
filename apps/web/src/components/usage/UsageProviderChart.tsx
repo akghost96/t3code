@@ -4,6 +4,7 @@ import { T, useGT, useLocale, useMessages } from "gt-react";
 import { useLayoutEffect, useRef, useState } from "react";
 
 import type { DailyTotals, HourlyTotals } from "@t3tools/shared/usageMerge";
+import { computeThroughputRates, formatTokensPerSecond } from "@t3tools/shared/tokenThroughput";
 import {
   formatDayShort,
   formatHourShort,
@@ -21,7 +22,7 @@ const TICK_COUNT = 4;
 const PLOT_TOP = 8;
 const NONE_LOADING: ReadonlySet<UsageProviderKind> = new Set();
 
-export type UsageChartMetric = "tokens" | "cost";
+export type UsageChartMetric = "tokens" | "cost" | "speed";
 
 interface UsageProviderChartProps {
   readonly providers: readonly UsageProviderKind[];
@@ -57,6 +58,10 @@ function valueFor(
 ): number {
   const entry = totals?.byProvider.get(provider);
   if (entry === undefined) return 0;
+  if (metric === "speed") {
+    const rates = computeThroughputRates(entry.throughput);
+    return rates.decodeTokPerSec ?? rates.prefillTokPerSec ?? 0;
+  }
   return metric === "tokens" ? entry.totalTokens : entry.costUsd;
 }
 
@@ -71,7 +76,14 @@ export function buildPeriodColumns(
       provider,
       value: valueFor(entry, provider, metric),
     }));
-    return { bands, total: bands.reduce((sum, band) => sum + band.value, 0) };
+    const total =
+      metric === "speed"
+        ? (() => {
+            const rates = computeThroughputRates(entry?.throughput);
+            return rates.decodeTokPerSec ?? rates.prefillTokPerSec ?? 0;
+          })()
+        : bands.reduce((sum, band) => sum + band.value, 0);
+    return { bands, total };
   });
 }
 
@@ -228,6 +240,7 @@ function UsageChartTooltip({
   column,
   providers,
   loadingProviders,
+  metric,
   format,
 }: {
   readonly tooltipRef: React.Ref<HTMLDivElement>;
@@ -235,6 +248,7 @@ function UsageChartTooltip({
   readonly column: DayColumn | undefined;
   readonly providers: readonly UsageProviderKind[];
   readonly loadingProviders: ReadonlySet<UsageProviderKind>;
+  readonly metric: UsageChartMetric;
   readonly format: (value: number) => string;
 }) {
   const partial = providers.some((provider) => loadingProviders.has(provider));
@@ -250,6 +264,7 @@ function UsageChartTooltip({
       <div className="mb-1 text-muted-foreground">{label}</div>
       {providers.map((provider) => {
         const { label: providerLabel, driverKind } = PROVIDER_PRESENTATION[provider];
+        const value = column?.bands.find((band) => band.provider === provider)?.value ?? 0;
         return (
           <div key={provider} className="flex items-center justify-between gap-3">
             <span className="flex items-center gap-1.5 text-muted-foreground">
@@ -266,17 +281,17 @@ function UsageChartTooltip({
                 loadingProviders.has(provider) ? "text-muted-foreground" : "text-foreground",
               )}
             >
-              {format(column?.bands.find((band) => band.provider === provider)?.value ?? 0)}
+              {metric === "speed" && value <= 0 ? "-" : format(value)}
             </span>
           </div>
         );
       })}
       <div className="mt-1 flex items-center justify-between gap-3 border-t border-border pt-1">
         <span className="text-muted-foreground">
-          <T>Total</T>
+          {metric === "speed" ? <T>Average</T> : <T>Total</T>}
         </span>
         <span className={cn("tabular-nums", partial ? "text-muted-foreground" : "text-foreground")}>
-          {format(column?.total ?? 0)}
+          {metric === "speed" && (column?.total ?? 0) <= 0 ? "-" : format(column?.total ?? 0)}
         </span>
       </div>
     </div>
@@ -289,6 +304,7 @@ function UsageChartPlot({
   stepX,
   providers,
   loadingProviders,
+  metric,
   format,
   formatTooltipPeriod,
   children,
@@ -298,6 +314,7 @@ function UsageChartPlot({
   readonly stepX: number;
   readonly providers: readonly UsageProviderKind[];
   readonly loadingProviders: ReadonlySet<UsageProviderKind>;
+  readonly metric: UsageChartMetric;
   readonly format: (value: number) => string;
   readonly formatTooltipPeriod: (period: string) => string;
   readonly children: React.ReactNode;
@@ -398,6 +415,7 @@ function UsageChartPlot({
           column={columns[hoverIndex]}
           providers={providers}
           loadingProviders={loadingProviders}
+          metric={metric}
           format={format}
         />
       )}
@@ -437,7 +455,12 @@ export function UsageProviderChart({
   const toY = (value: number) => valueToY(value, scale.max);
   const seriesClassName = (loading: boolean) =>
     cn("transition-opacity", loading && "opacity-40 delay-150");
-  const format = metric === "tokens" ? formatTokens : (value: number) => formatUsd(value, locale);
+  const format =
+    metric === "speed"
+      ? formatTokensPerSecond
+      : metric === "tokens"
+        ? formatTokens
+        : (value: number) => formatUsd(value, locale);
   const formatPeriod = (period: string) =>
     resolution === "hour"
       ? formatHourShort(period, timeZone, hour12, locale)
@@ -470,6 +493,7 @@ export function UsageProviderChart({
           stepX={stepX}
           providers={providers}
           loadingProviders={loadingProviders}
+          metric={metric}
           format={format}
           formatTooltipPeriod={formatTooltipPeriod}
         >
@@ -536,12 +560,16 @@ export function UsageProviderChart({
         <table>
           <caption>
             {resolution === "hour"
-              ? metric === "tokens"
-                ? gt("Hourly processed tokens by provider")
-                : gt("Hourly cost by provider")
-              : metric === "tokens"
-                ? gt("Daily processed tokens by provider")
-                : gt("Daily cost by provider")}
+              ? metric === "speed"
+                ? gt("Hourly decode speed by provider")
+                : metric === "tokens"
+                  ? gt("Hourly processed tokens by provider")
+                  : gt("Hourly cost by provider")
+              : metric === "speed"
+                ? gt("Daily decode speed by provider")
+                : metric === "tokens"
+                  ? gt("Daily processed tokens by provider")
+                  : gt("Daily cost by provider")}
           </caption>
           <thead>
             <tr>
@@ -552,9 +580,7 @@ export function UsageProviderChart({
                 </th>
               ))}
               {providers.length > 1 ? (
-                <th scope="col">
-                  <T>Total</T>
-                </th>
+                <th scope="col">{metric === "speed" ? <T>Average</T> : <T>Total</T>}</th>
               ) : null}
             </tr>
           </thead>

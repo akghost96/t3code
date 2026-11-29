@@ -29,6 +29,7 @@ import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
+import { buildTurnThroughput } from "@t3tools/shared/tokenThroughput";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -1562,13 +1563,32 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             if (result.turnId !== turn.nativeId) break;
             if (result.usage) {
               const usage = result.usage;
+              const inputTokens =
+                turn.providerTurn.turnTokenUsage?.inputTokens ?? usage.inputTokens;
+              const prefillDurationMs =
+                result.timeToFirstTokenMs !== undefined && result.timeToFirstTokenMs > 0
+                  ? result.timeToFirstTokenMs
+                  : undefined;
+              const decodeDurationMs =
+                result.durationMs !== undefined &&
+                prefillDurationMs !== undefined &&
+                result.durationMs > prefillDurationMs
+                  ? result.durationMs - prefillDurationMs
+                  : undefined;
+              const throughput = buildTurnThroughput({
+                prefillTokens: inputTokens,
+                prefillDurationMs,
+                decodeTokens: usage.outputTokens,
+                decodeDurationMs,
+                timingSource: "native",
+              });
               turn.providerTurn = {
                 ...turn.providerTurn,
                 turnTokenUsage: {
                   usageScope: "main_agent",
                   usageStatus: "complete",
                   hasSubagents: [...turn.items.values()].some((item) => item.kind === "subagent"),
-                  inputTokens: turn.providerTurn.turnTokenUsage?.inputTokens ?? usage.inputTokens,
+                  inputTokens,
                   outputTokens: usage.outputTokens,
                   cachedInputTokens: usage.cacheReadTokens ?? usage.cachedTokens,
                   reasoningTokens: usage.reasoningTokens,
@@ -1576,6 +1596,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                     ? {}
                     : { cacheCreationTokens: usage.cacheWriteTokens }),
                 },
+                ...(throughput === undefined ? {} : { throughput }),
               };
             }
             const status =

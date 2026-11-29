@@ -2,7 +2,10 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   claudeLedgerDelta,
   claudeModelLedger,
+  createClaudeTurnThroughputState,
+  finalizeClaudeTurnThroughput,
   normalizeClaudeTurnTokenUsage,
+  recordClaudeStreamEventTiming,
 } from "./ClaudeTurnTokenUsage.ts";
 import {
   accumulateCodexTurnTokenUsage,
@@ -231,5 +234,58 @@ describe("billable native turn usage", () => {
         [{ input_tokens: 4, output_tokens: 2 }],
       ),
     ).toMatchObject({ usageStatus: "complete", inputTokens: 9, outputTokens: 5 });
+  });
+
+  it("derives native Claude prefill and decode throughput across multi-call stream events", () => {
+    const state = createClaudeTurnThroughputState();
+    recordClaudeStreamEventTiming(
+      state,
+      {
+        event: {
+          type: "message_start",
+          message: {
+            usage: {
+              input_tokens: 100,
+              cache_read_input_tokens: 1900,
+              cache_creation_input_tokens: 0,
+            },
+          },
+        },
+        ttft_ms: 1000,
+      },
+      1000,
+    );
+    recordClaudeStreamEventTiming(
+      state,
+      { event: { type: "content_block_delta", delta: { type: "text_delta" } } },
+      1010,
+    );
+    recordClaudeStreamEventTiming(
+      state,
+      { event: { type: "message_delta", usage: { output_tokens: 120 } } },
+      2500,
+    );
+    recordClaudeStreamEventTiming(state, { event: { type: "message_stop" } }, 2510);
+
+    const turnUsage = normalizeClaudeTurnTokenUsage(
+      {
+        subtype: "success",
+        usage: { input_tokens: 100, cache_read_input_tokens: 1900, output_tokens: 120 },
+      },
+      false,
+      "completed",
+    );
+
+    expect(
+      finalizeClaudeTurnThroughput(state, turnUsage, {
+        duration_api_ms: 3000,
+      }),
+    ).toEqual({
+      prefillTokens: 2000,
+      prefillDurationMs: 1000,
+      decodeTokens: 120,
+      decodeDurationMs: 2000,
+      timingSource: "native",
+    });
   });
 });

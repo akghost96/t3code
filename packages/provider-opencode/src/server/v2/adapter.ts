@@ -1,6 +1,7 @@
 import * as Path from "effect/Path";
 import * as Option from "effect/Option";
 import * as NodeURL from "node:url";
+import { buildTurnThroughput } from "@t3tools/shared/tokenThroughput";
 
 import {
   AbsolutePath,
@@ -260,6 +261,19 @@ interface ActiveTurn {
     cacheWrite: number;
     output: number;
     reasoning: number;
+  };
+  readonly throughput: {
+    prefillTokens: number;
+    prefillDurationMs: number;
+    decodeTokens: number;
+    decodeDurationMs: number;
+    activeStep:
+      | {
+          readonly startedAtMs: number;
+          firstOutputAtMs: number | null;
+          streamedAtMs: number | null;
+        }
+      | undefined;
   };
   // Steps OpenCode started; a step that ends without tokens leaves the total partial.
   startedSteps: number;
@@ -1772,6 +1786,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       ordinals: new Map(),
       nextOrdinal: providerTurn.ordinal * 100 + 1,
       usage: { input: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 0 },
+      throughput: {
+        prefillTokens: 0,
+        prefillDurationMs: 0,
+        decodeTokens: 0,
+        decodeDurationMs: 0,
+        activeStep: undefined,
+      },
       startedSteps: 0,
       missedEvents: false,
       steps: 0,
@@ -2510,12 +2531,20 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       );
       const window = windowOf(turn.input.runtimePolicy.cwd, turn.input.modelSelection.model);
       const lastStep = turn.lastStep;
+      const throughput = buildTurnThroughput({
+        prefillTokens: turn.throughput.prefillTokens,
+        prefillDurationMs: turn.throughput.prefillDurationMs,
+        decodeTokens: turn.throughput.decodeTokens,
+        decodeDurationMs: turn.throughput.decodeDurationMs,
+        timingSource: "native",
+      });
       yield* emitProviderTurn(turn, {
         ...turn.providerTurn,
         status: terminal.status,
         completedAt,
         ...(promptDropped ? { promptDropped: true } : {}),
         turnTokenUsage: turnTokenUsage(turn, terminal.status),
+        ...(throughput === undefined ? {} : { throughput }),
         ...(lastStep === undefined
           ? {}
           : {
@@ -2962,6 +2991,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         case "session.text.ended":
         case "session.reasoning.ended": {
           const data = event.data;
+          if (
+            turn.throughput.activeStep !== undefined &&
+            turn.throughput.activeStep.firstOutputAtMs === null &&
+            (event.type === "session.text.delta" || event.type === "session.reasoning.delta")
+          ) {
+            turn.throughput.activeStep.firstOutputAtMs = event.created;
+          }
           const kind = event.type.startsWith("session.text.") ? "text" : "reasoning";
           return yield* emitText(state, turn, data, kind, (text) =>
             "delta" in data ? text + data.delta : "text" in data ? data.text : text,
@@ -3095,18 +3131,45 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         case "session.step.started":
           turn.startedSteps += 1;
           turn.models.add(`${event.data.model.providerID}/${event.data.model.id}`);
+          turn.throughput.activeStep = {
+            startedAtMs: event.data.started,
+            firstOutputAtMs: null,
+            streamedAtMs: null,
+          };
+          return;
+        case "session.step.streamed":
+          if (turn.throughput.activeStep !== undefined) {
+            turn.throughput.activeStep.streamedAtMs = event.created;
+          }
           return;
         case "session.step.ended":
         case "session.step.failed": {
+          const stepTiming = turn.throughput.activeStep;
+          turn.throughput.activeStep = undefined;
           const tokens = event.data.tokens;
           if (tokens === undefined) return;
           turn.steps += 1;
           turn.lastStep = tokens;
-          turn.usage.input += tokens.input + tokens.cache.read + tokens.cache.write;
+          const stepInput = tokens.input + tokens.cache.read + tokens.cache.write;
+          const stepOutput = tokens.output + tokens.reasoning;
+          turn.usage.input += stepInput;
           turn.usage.cached += tokens.cache.read;
           turn.usage.cacheWrite += tokens.cache.write;
-          turn.usage.output += tokens.output + tokens.reasoning;
+          turn.usage.output += stepOutput;
           turn.usage.reasoning += tokens.reasoning;
+          if (stepTiming !== undefined && stepTiming.firstOutputAtMs !== null) {
+            const prefillMs = stepTiming.firstOutputAtMs - stepTiming.startedAtMs;
+            if (prefillMs > 0 && stepInput > 0) {
+              turn.throughput.prefillTokens += stepInput;
+              turn.throughput.prefillDurationMs += prefillMs;
+            }
+            const streamEndMs = stepTiming.streamedAtMs ?? event.created;
+            const decodeMs = streamEndMs - stepTiming.firstOutputAtMs;
+            if (decodeMs > 0 && stepOutput > 0) {
+              turn.throughput.decodeTokens += stepOutput;
+              turn.throughput.decodeDurationMs += decodeMs;
+            }
+          }
           return;
         }
         case "session.retry.scheduled":

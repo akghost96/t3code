@@ -1,5 +1,6 @@
 import type { SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
-import type { RuntimeTurnState, TurnTokenUsage } from "@t3tools/contracts";
+import type { RuntimeTurnState, TurnThroughput, TurnTokenUsage } from "@t3tools/contracts";
+import { buildTurnThroughput } from "@t3tools/shared/tokenThroughput";
 
 function finiteNonNegativeInteger(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
@@ -238,4 +239,178 @@ export function normalizeClaudeTurnTokenUsage(
     ...(inputTokens !== undefined ? { inputTokens } : {}),
     ...(rawOutputTokens !== undefined ? { outputTokens: rawOutputTokens } : {}),
   };
+}
+
+interface ClaudeActiveStreamCall {
+  readonly inputTokens: number;
+  readonly ttftMs: number | undefined;
+  firstDeltaMs: number | null;
+  lastDeltaMs: number | null;
+  outputTokens: number;
+}
+
+export interface ClaudeTurnThroughputState {
+  prefillTokens: number;
+  prefillDurationMs: number;
+  decodeTokens: number;
+  decodeDurationMs: number;
+  steeredApiDurationMs: number;
+  sawNativeTiming: boolean;
+  currentCall: ClaudeActiveStreamCall | null;
+}
+
+export function createClaudeTurnThroughputState(): ClaudeTurnThroughputState {
+  return {
+    prefillTokens: 0,
+    prefillDurationMs: 0,
+    decodeTokens: 0,
+    decodeDurationMs: 0,
+    steeredApiDurationMs: 0,
+    sawNativeTiming: false,
+    currentCall: null,
+  };
+}
+
+function positiveFiniteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function flushClaudeStreamCall(state: ClaudeTurnThroughputState): void {
+  const call = state.currentCall;
+  if (call === null) return;
+  state.currentCall = null;
+  if (call.ttftMs !== undefined && call.ttftMs > 0 && call.inputTokens > 0) {
+    state.prefillTokens += call.inputTokens;
+    state.prefillDurationMs += call.ttftMs;
+    state.sawNativeTiming = true;
+  }
+  if (
+    call.firstDeltaMs !== null &&
+    call.lastDeltaMs !== null &&
+    call.lastDeltaMs > call.firstDeltaMs &&
+    call.outputTokens > 0
+  ) {
+    state.decodeTokens += call.outputTokens;
+    state.decodeDurationMs += call.lastDeltaMs - call.firstDeltaMs;
+  }
+}
+
+export function recordClaudeStreamEventTiming(
+  state: ClaudeTurnThroughputState,
+  message: {
+    readonly event:
+      | {
+          readonly type: string;
+          readonly message?: unknown;
+          readonly usage?: unknown;
+          readonly delta?: unknown;
+        }
+      | { readonly type: string };
+    readonly ttft_ms?: unknown;
+  },
+  nowMs: number,
+): void {
+  const event = message.event as {
+    readonly type: string;
+    readonly message?: { readonly usage?: unknown };
+    readonly usage?: unknown;
+  };
+  if (event.type === "message_start") {
+    flushClaudeStreamCall(state);
+    const usage = (event.message?.usage ?? {}) as Record<string, unknown>;
+    const inputTokens =
+      (finiteNonNegativeInteger(usage.input_tokens) ?? 0) +
+      (finiteNonNegativeInteger(usage.cache_read_input_tokens) ?? 0) +
+      (finiteNonNegativeInteger(usage.cache_creation_input_tokens) ?? 0);
+    state.currentCall = {
+      inputTokens,
+      ttftMs: positiveFiniteNumber(message.ttft_ms),
+      firstDeltaMs: null,
+      lastDeltaMs: null,
+      outputTokens: finiteNonNegativeInteger(usage.output_tokens) ?? 0,
+    };
+    return;
+  }
+  if (event.type === "content_block_delta") {
+    const call = state.currentCall;
+    if (call === null) return;
+    if (call.firstDeltaMs === null) call.firstDeltaMs = nowMs;
+    call.lastDeltaMs = nowMs;
+    return;
+  }
+  if (event.type === "message_delta") {
+    const call = state.currentCall;
+    if (call === null) return;
+    const usage = (event.usage ?? {}) as Record<string, unknown>;
+    const out = finiteNonNegativeInteger(usage.output_tokens);
+    if (out !== undefined && out > call.outputTokens) {
+      call.outputTokens = out;
+    }
+    return;
+  }
+  if (event.type === "message_stop") {
+    flushClaudeStreamCall(state);
+  }
+}
+
+export function recordClaudeSteeredResultTiming(
+  state: ClaudeTurnThroughputState,
+  result: { readonly duration_api_ms?: unknown } | undefined,
+): void {
+  const apiMs = positiveFiniteNumber(result?.duration_api_ms);
+  if (apiMs !== undefined) {
+    state.steeredApiDurationMs += apiMs;
+    state.sawNativeTiming = true;
+  }
+}
+
+export function finalizeClaudeTurnThroughput(
+  state: ClaudeTurnThroughputState,
+  turnTokenUsage: TurnTokenUsage,
+  result:
+    | {
+        readonly duration_api_ms?: unknown;
+        readonly ttft_ms?: unknown;
+        readonly ttft_stream_ms?: unknown;
+      }
+    | undefined,
+): TurnThroughput | undefined {
+  flushClaudeStreamCall(state);
+  if (turnTokenUsage.localCommand === true || turnTokenUsage.usageStatus === "unavailable") {
+    return undefined;
+  }
+
+  const finalApiMs = positiveFiniteNumber(result?.duration_api_ms);
+  const totalApiDurationMs = state.steeredApiDurationMs + (finalApiMs ?? 0);
+  const resultTtftMs =
+    positiveFiniteNumber(result?.ttft_ms) ?? positiveFiniteNumber(result?.ttft_stream_ms);
+
+  const hasPerCallPrefill = state.prefillDurationMs > 0 && state.prefillTokens > 0;
+  const prefillTokens = hasPerCallPrefill
+    ? state.prefillTokens
+    : resultTtftMs !== undefined
+      ? turnTokenUsage.inputTokens
+      : undefined;
+  const prefillDurationMs = hasPerCallPrefill ? state.prefillDurationMs : resultTtftMs;
+
+  const decodeTokens =
+    turnTokenUsage.outputTokens ?? (state.decodeTokens > 0 ? state.decodeTokens : undefined);
+  const decodeDurationMs =
+    totalApiDurationMs > 0 &&
+    prefillDurationMs !== undefined &&
+    totalApiDurationMs > prefillDurationMs
+      ? totalApiDurationMs - prefillDurationMs
+      : state.decodeDurationMs > 0
+        ? state.decodeDurationMs
+        : undefined;
+
+  const isNative = state.sawNativeTiming || finalApiMs !== undefined || resultTtftMs !== undefined;
+
+  return buildTurnThroughput({
+    prefillTokens,
+    prefillDurationMs,
+    decodeTokens,
+    decodeDurationMs,
+    timingSource: isNative ? "native" : "observed",
+  });
 }

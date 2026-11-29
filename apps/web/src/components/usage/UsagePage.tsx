@@ -42,6 +42,7 @@ import { isModelPickerOpen } from "../../modelPickerVisibility";
 import { shortcutLabelForCommand } from "../../keybindings";
 import { useUsage, type EnvironmentUsageStatus } from "../../state/usage";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { computeThroughputRates, formatTokensPerSecond } from "@t3tools/shared/tokenThroughput";
 import {
   enumerateDays,
   enumerateHourStarts,
@@ -81,12 +82,13 @@ import { WorkspacePageContainer } from "../WorkspacePageContainer";
 import { UsageAccessQuestion, type UsageAccessPrompt } from "./UsageAccessDialog";
 import { UsageLimitsSection } from "./UsageLimits";
 import { UsagePriceOverrides } from "./UsagePriceOverrides";
-import { UsageProviderChart } from "./UsageProviderChart";
+import { UsageProviderChart, type UsageChartMetric } from "./UsageProviderChart";
 import { SpeedPremium, UsageModelDialog } from "./UsageModelDialog";
 import { UsageShareBar } from "./UsageShareBar";
 import {
   costTypeSegments,
   modelShare,
+  sortModelsBySpeed,
   sortModelsByTokens,
   speedCostSegments,
   tokenTypeSegments,
@@ -580,7 +582,7 @@ export function UsagePage() {
                 days={days}
                 hours={hours}
                 showingKept={showingKept}
-                metric={metric === "tokens" ? "tokens" : "cost"}
+                metric={metric}
                 selectedEnvironments={selectedEnvironments}
                 hiddenProviders={hiddenProviders}
                 refreshingUsage={refreshingUsage}
@@ -595,7 +597,7 @@ export function UsagePage() {
         <UsageModelDialogHost
           models={merged.models}
           environments={selectedEnvironments}
-          metric={metric === "tokens" ? "tokens" : "cost"}
+          metric={metric}
           chartWindow={{
             days,
             hours,
@@ -641,7 +643,7 @@ function UsageOverview({
   readonly days: readonly string[];
   readonly hours: readonly string[];
   readonly showingKept: boolean;
-  readonly metric: "tokens" | "cost";
+  readonly metric: UsageChartMetric;
   readonly selectedEnvironments: readonly EnvironmentUsageStatus[];
   readonly hiddenProviders: ReadonlySet<UsageProviderKind>;
   readonly refreshingUsage: boolean;
@@ -681,14 +683,23 @@ function UsageOverview({
   const breakdownPeriods: readonly (DailyTotals | HourlyTotals)[] = (
     shownHourly ? merged.hourly : merged.daily
   ).toReversed();
+  const overallRates = computeThroughputRates(merged.throughput);
+  const showThroughput = merged.throughput.timedRecords > 0 || metric === "speed";
   const breakdownModels =
-    breakdown === "model" && metric === "tokens"
-      ? sortModelsByTokens(merged.models)
+    breakdown === "model"
+      ? metric === "speed"
+        ? sortModelsBySpeed(merged.models)
+        : metric === "tokens"
+          ? sortModelsByTokens(merged.models)
+          : merged.models
       : merged.models;
-  const breakdownPeak = breakdownModels.reduce(
-    (peak, model) => Math.max(peak, metric === "tokens" ? model.totalTokens : model.costUsd),
-    0,
-  );
+  const breakdownPeak = breakdownModels.reduce((peak, model) => {
+    if (metric === "speed") {
+      const rates = computeThroughputRates(model.throughput);
+      return Math.max(peak, rates.decodeTokPerSec ?? rates.prefillTokPerSec ?? 0);
+    }
+    return Math.max(peak, metric === "tokens" ? model.totalTokens : model.costUsd);
+  }, 0);
   const rankedProviders = rankProvidersByMetric(activeProviders, merged.providers, metric);
 
   return (
@@ -707,19 +718,51 @@ function UsageOverview({
                 figureClass(loadingPartial),
               )}
             >
-              {metric === "cost"
-                ? formatUsd(merged.costUsd, locale)
-                : formatTokens(merged.totalTokens)}
+              {metric === "speed"
+                ? overallRates.decodeTokPerSec !== null
+                  ? formatTokensPerSecond(overallRates.decodeTokPerSec)
+                  : overallRates.prefillTokPerSec !== null
+                    ? formatTokensPerSecond(overallRates.prefillTokPerSec)
+                    : "-"
+                : metric === "cost"
+                  ? formatUsd(merged.costUsd, locale)
+                  : formatTokens(merged.totalTokens)}
             </p>
             <p className="inline-flex items-center gap-1 text-xs text-muted-foreground">
               <span>
-                <span className={figureClass(loadingPartial)}>
-                  {gt("{count, plural, one {{formatted} session} other {{formatted} sessions}}", {
-                    count: merged.sessions,
-                    formatted: formatCount(merged.sessions, locale),
-                  })}
-                </span>
-                {metric === "cost" && ` · ${gt("API estimate")}`}
+                {metric === "speed" ? (
+                  <span className={figureClass(loadingPartial)}>
+                    {overallRates.prefillTokPerSec !== null
+                      ? gt(
+                          "Prefill {prefill} · {count, plural, one {{formatted} timed turn} other {{formatted} timed turns}}",
+                          {
+                            prefill: formatTokensPerSecond(overallRates.prefillTokPerSec),
+                            count: merged.throughput.timedRecords,
+                            formatted: formatCount(merged.throughput.timedRecords, locale),
+                          },
+                        )
+                      : gt(
+                          "{count, plural, one {{formatted} timed turn} other {{formatted} timed turns}}",
+                          {
+                            count: merged.throughput.timedRecords,
+                            formatted: formatCount(merged.throughput.timedRecords, locale),
+                          },
+                        )}
+                  </span>
+                ) : (
+                  <>
+                    <span className={figureClass(loadingPartial)}>
+                      {gt(
+                        "{count, plural, one {{formatted} session} other {{formatted} sessions}}",
+                        {
+                          count: merged.sessions,
+                          formatted: formatCount(merged.sessions, locale),
+                        },
+                      )}
+                    </span>
+                    {metric === "cost" && ` · ${gt("API estimate")}`}
+                  </>
+                )}
               </span>
               {metric === "cost" && merged.costQuality.unpricedShare > 0 && (
                 <Popover>
@@ -752,6 +795,7 @@ function UsageOverview({
 
           {rankedProviders.map((provider) => {
             const totals = merged.providers.find((entry) => entry.provider === provider);
+            const providerRates = computeThroughputRates(totals?.throughput);
             const share = metric === "cost" ? (totals?.costShare ?? 0) : (totals?.tokenShare ?? 0);
             const providerSessions = totals?.sessions ?? 0;
             const sessionLabel = gt(
@@ -760,6 +804,9 @@ function UsageOverview({
             );
             const providerLoading = loadingProviders.has(provider);
             const awaitingData = providerLoading && !providersWithData.has(provider);
+            const providerPrimarySpeed =
+              providerRates.decodeTokPerSec ?? providerRates.prefillTokPerSec;
+            const providerTimedTurns = totals?.throughput?.timedRecords ?? 0;
             return (
               <div key={provider} className="flex flex-col gap-1">
                 <dl className="flex items-baseline justify-between gap-4">
@@ -793,9 +840,13 @@ function UsageOverview({
                   >
                     {awaitingData
                       ? "-"
-                      : metric === "cost"
-                        ? formatUsd(totals?.costUsd ?? 0, locale)
-                        : formatTokens(totals?.totalTokens ?? 0)}
+                      : metric === "speed"
+                        ? providerPrimarySpeed !== null
+                          ? formatTokensPerSecond(providerPrimarySpeed)
+                          : "-"
+                        : metric === "cost"
+                          ? formatUsd(totals?.costUsd ?? 0, locale)
+                          : formatTokens(totals?.totalTokens ?? 0)}
                   </dd>
                 </dl>
                 <p
@@ -805,15 +856,34 @@ function UsageOverview({
                     awaitingData && "invisible",
                   )}
                 >
-                  {metric === "cost"
-                    ? gt("{share} of cost · {tokens} tokens", {
-                        share: formatPercent(share),
-                        tokens: formatTokens(totals?.totalTokens ?? 0),
-                      })
-                    : gt("{share} of tokens · {cost}", {
-                        share: formatPercent(share),
-                        cost: formatUsd(totals?.costUsd ?? 0, locale),
-                      })}
+                  {metric === "speed"
+                    ? providerRates.prefillTokPerSec !== null
+                      ? gt(
+                          "Prefill {prefill} · {count, plural, one {{formatted} timed turn} other {{formatted} timed turns}}",
+                          {
+                            prefill: formatTokensPerSecond(providerRates.prefillTokPerSec),
+                            count: providerTimedTurns,
+                            formatted: formatCount(providerTimedTurns, locale),
+                          },
+                        )
+                      : providerTimedTurns > 0
+                        ? gt(
+                            "{count, plural, one {{formatted} timed turn} other {{formatted} timed turns}}",
+                            {
+                              count: providerTimedTurns,
+                              formatted: formatCount(providerTimedTurns, locale),
+                            },
+                          )
+                        : gt("No timed turns")
+                    : metric === "cost"
+                      ? gt("{share} of cost · {tokens} tokens", {
+                          share: formatPercent(share),
+                          tokens: formatTokens(totals?.totalTokens ?? 0),
+                        })
+                      : gt("{share} of tokens · {cost}", {
+                          share: formatPercent(share),
+                          cost: formatUsd(totals?.costUsd ?? 0, locale),
+                        })}
                 </p>
               </div>
             );
@@ -823,12 +893,16 @@ function UsageOverview({
         <div className="flex min-w-0 flex-col gap-3">
           <h2 className="text-sm font-medium text-foreground">
             {shownHourly
-              ? metric === "tokens"
-                ? gt("Hourly processed tokens")
-                : gt("Hourly cost")
-              : metric === "tokens"
-                ? gt("Daily processed tokens")
-                : gt("Daily cost")}
+              ? metric === "speed"
+                ? gt("Hourly decode speed")
+                : metric === "tokens"
+                  ? gt("Hourly processed tokens")
+                  : gt("Hourly cost")
+              : metric === "speed"
+                ? gt("Daily decode speed")
+                : metric === "tokens"
+                  ? gt("Daily processed tokens")
+                  : gt("Daily cost")}
           </h2>
           <UsageProviderChart
             providers={activeProviders}
@@ -877,13 +951,40 @@ function UsageOverview({
             value={formatUsd(merged.costQuality.cacheSavingsUsd, locale)}
           />
         </dl>
+        {showThroughput ? (
+          <dl className="grid grid-cols-2 gap-x-6 gap-y-4 border-t border-border/50 pt-3 md:grid-cols-5">
+            <Metric
+              loading={loadingPartial}
+              label={gt("Prefill speed")}
+              value={
+                overallRates.prefillTokPerSec !== null
+                  ? formatTokensPerSecond(overallRates.prefillTokPerSec)
+                  : "-"
+              }
+            />
+            <Metric
+              loading={loadingPartial}
+              label={gt("Decode speed")}
+              value={
+                overallRates.decodeTokPerSec !== null
+                  ? formatTokensPerSecond(overallRates.decodeTokPerSec)
+                  : "-"
+              }
+            />
+            <Metric
+              loading={loadingPartial}
+              label={gt("Timed turns")}
+              value={formatCount(merged.throughput.timedRecords, locale)}
+            />
+          </dl>
+        ) : null}
       </section>
 
       {merged.totalTokens > 0 ? (
         <section
           className={cn("grid gap-x-12 gap-y-8 lg:grid-cols-2", figureClass(loadingPartial))}
         >
-          {metric === "tokens" ? (
+          {metric === "tokens" || metric === "speed" ? (
             <UsageShareBar
               label={gt("Tokens by type")}
               segments={tokenTypeSegments(merged)}
@@ -950,6 +1051,26 @@ function UsageOverview({
                 <th className="hidden py-2 pl-6 font-normal sm:table-cell">
                   <T context="column heading, percentage share">Share</T>
                 </th>
+                {showThroughput ? (
+                  <>
+                    <th
+                      className={cn(
+                        "py-2 pl-6 font-normal",
+                        metric !== "speed" && "hidden md:table-cell",
+                      )}
+                    >
+                      <T context="column heading, prefill throughput">Prefill</T>
+                    </th>
+                    <th
+                      className={cn(
+                        "py-2 pl-6 font-normal",
+                        metric !== "speed" && "hidden md:table-cell",
+                      )}
+                    >
+                      <T context="column heading, decode throughput">Decode</T>
+                    </th>
+                  </>
+                ) : null}
                 <th className="py-2 pr-2 pl-6 font-normal">
                   <T>Tokens</T>
                 </th>
@@ -958,14 +1079,23 @@ function UsageOverview({
             <tbody>
               {breakdownModels.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-6 text-center text-muted-foreground">
+                  <td
+                    colSpan={showThroughput ? 7 : 5}
+                    className="py-6 text-center text-muted-foreground"
+                  >
                     <T>No activity in this window.</T>
                   </td>
                 </tr>
               ) : (
                 breakdownModels.map((model, index) => {
                   const key = `${model.provider}:${model.model}`;
-                  const value = metric === "tokens" ? model.totalTokens : model.costUsd;
+                  const modelRates = computeThroughputRates(model.throughput);
+                  const value =
+                    metric === "speed"
+                      ? (modelRates.decodeTokPerSec ?? modelRates.prefillTokPerSec ?? 0)
+                      : metric === "tokens"
+                        ? model.totalTokens
+                        : model.costUsd;
                   const hasBar = value > 0 && breakdownPeak > 0;
                   const share = modelShare(model, metric === "tokens" ? "tokens" : "cost");
                   const rowFigures = figureClass(loadingProviders.has(model.provider));
@@ -1011,6 +1141,33 @@ function UsageOverview({
                       <td className={cn("hidden py-2.5 pl-6 sm:table-cell", rowFigures)}>
                         {share === null ? "" : formatPercent(share)}
                       </td>
+                      {showThroughput ? (
+                        <>
+                          <td
+                            className={cn(
+                              "py-2.5 pl-6",
+                              metric !== "speed" && "hidden md:table-cell",
+                              rowFigures,
+                            )}
+                          >
+                            {modelRates.prefillTokPerSec !== null
+                              ? formatTokensPerSecond(modelRates.prefillTokPerSec)
+                              : "-"}
+                          </td>
+                          <td
+                            className={cn(
+                              "py-2.5 pl-6",
+                              metric === "speed" && "text-foreground",
+                              metric !== "speed" && "hidden md:table-cell",
+                              rowFigures,
+                            )}
+                          >
+                            {modelRates.decodeTokPerSec !== null
+                              ? formatTokensPerSecond(modelRates.decodeTokPerSec)
+                              : "-"}
+                          </td>
+                        </>
+                      ) : null}
                       <td className={cn("py-2.5 pr-2 pl-6", rowFigures)}>
                         {formatTokens(model.totalTokens)}
                       </td>
@@ -1039,12 +1196,25 @@ function UsageOverview({
                       {PROVIDER_PRESENTATION[provider].label}
                     </th>
                   ))}
-                  <th className="py-2 pl-4 text-right font-normal">
-                    <T>Total</T>
-                  </th>
-                  <th className="py-2 pr-2 pl-4 text-right font-normal">
-                    <T>Tokens</T>
-                  </th>
+                  {metric === "speed" ? (
+                    <>
+                      <th className="py-2 pl-4 text-right font-normal">
+                        <T context="column heading, prefill throughput">Prefill</T>
+                      </th>
+                      <th className="py-2 pr-2 pl-4 text-right font-normal">
+                        <T context="column heading, decode throughput">Decode</T>
+                      </th>
+                    </>
+                  ) : (
+                    <>
+                      <th className="py-2 pl-4 text-right font-normal">
+                        <T>Total</T>
+                      </th>
+                      <th className="py-2 pr-2 pl-4 text-right font-normal">
+                        <T>Tokens</T>
+                      </th>
+                    </>
+                  )}
                 </tr>
               </thead>
               <tbody>
@@ -1058,45 +1228,90 @@ function UsageOverview({
                     </td>
                   </tr>
                 ) : (
-                  breakdownPeriods.map((period) => (
-                    <tr
-                      key={"hourStart" in period ? period.hourStart : period.day}
-                      className="border-b border-border/50 transition-colors hover:bg-muted/50"
-                    >
-                      <td className="py-2 pl-2 text-foreground">
-                        {"hourStart" in period
-                          ? formatHourShort(period.hourStart, shownWindow.timeZone, hour12, locale)
-                          : formatDayShort(period.day, locale)}
-                      </td>
-                      {activeProviders.map((provider) => (
-                        <td
-                          key={provider}
-                          className={cn(
-                            "py-2 pl-4 text-right text-muted-foreground tabular-nums",
-                            figureClass(loadingProviders.has(provider)),
-                          )}
-                        >
-                          {formatUsd(period.byProvider.get(provider)?.costUsd ?? 0, locale)}
+                  breakdownPeriods.map((period) => {
+                    const periodRates = computeThroughputRates(period.throughput);
+                    return (
+                      <tr
+                        key={"hourStart" in period ? period.hourStart : period.day}
+                        className="border-b border-border/50 transition-colors hover:bg-muted/50"
+                      >
+                        <td className="py-2 pl-2 text-foreground">
+                          {"hourStart" in period
+                            ? formatHourShort(
+                                period.hourStart,
+                                shownWindow.timeZone,
+                                hour12,
+                                locale,
+                              )
+                            : formatDayShort(period.day, locale)}
                         </td>
-                      ))}
-                      <td
-                        className={cn(
-                          "py-2 pl-4 text-right text-foreground tabular-nums",
-                          figureClass(loadingPartial),
+                        {activeProviders.map((provider) => {
+                          const entry = period.byProvider.get(provider);
+                          const providerRates = computeThroughputRates(entry?.throughput);
+                          const speedRate =
+                            providerRates.decodeTokPerSec ?? providerRates.prefillTokPerSec;
+                          return (
+                            <td
+                              key={provider}
+                              className={cn(
+                                "py-2 pl-4 text-right text-muted-foreground tabular-nums",
+                                figureClass(loadingProviders.has(provider)),
+                              )}
+                            >
+                              {metric === "speed"
+                                ? speedRate !== null
+                                  ? formatTokensPerSecond(speedRate)
+                                  : "-"
+                                : formatUsd(entry?.costUsd ?? 0, locale)}
+                            </td>
+                          );
+                        })}
+                        {metric === "speed" ? (
+                          <>
+                            <td
+                              className={cn(
+                                "py-2 pl-4 text-right text-muted-foreground tabular-nums",
+                                figureClass(loadingPartial),
+                              )}
+                            >
+                              {periodRates.prefillTokPerSec !== null
+                                ? formatTokensPerSecond(periodRates.prefillTokPerSec)
+                                : "-"}
+                            </td>
+                            <td
+                              className={cn(
+                                "py-2 pr-2 pl-4 text-right text-foreground tabular-nums",
+                                figureClass(loadingPartial),
+                              )}
+                            >
+                              {periodRates.decodeTokPerSec !== null
+                                ? formatTokensPerSecond(periodRates.decodeTokPerSec)
+                                : "-"}
+                            </td>
+                          </>
+                        ) : (
+                          <>
+                            <td
+                              className={cn(
+                                "py-2 pl-4 text-right text-foreground tabular-nums",
+                                figureClass(loadingPartial),
+                              )}
+                            >
+                              {formatUsd(period.costUsd, locale)}
+                            </td>
+                            <td
+                              className={cn(
+                                "py-2 pr-2 pl-4 text-right text-muted-foreground tabular-nums",
+                                figureClass(loadingPartial),
+                              )}
+                            >
+                              {formatTokens(period.totalTokens)}
+                            </td>
+                          </>
                         )}
-                      >
-                        {formatUsd(period.costUsd, locale)}
-                      </td>
-                      <td
-                        className={cn(
-                          "py-2 pr-2 pl-4 text-right text-muted-foreground tabular-nums",
-                          figureClass(loadingPartial),
-                        )}
-                      >
-                        {formatTokens(period.totalTokens)}
-                      </td>
-                    </tr>
-                  ))
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>

@@ -289,6 +289,72 @@ describe("UsageAggregator", () => {
     expect(result.buckets[0]?.costUsd).toBeCloseTo(0.00925, 9);
     expect(result.buckets[0]?.unpricedRecords).toBe(0);
   });
+
+  it("attaches turn throughput to matching buckets once and emits fallback buckets for unmatched cells", () => {
+    const aggregator = new UsageAggregator({
+      timeZone: "UTC",
+      sinceDay: "2026-08-07",
+      untilDay: "2026-08-07",
+      rates: new Map(),
+      modelAliases: new Map([["example-preview", "claude-fable-5"]]),
+    });
+
+    aggregator.add(record({ model: "example-preview" }), "/home/a/.claude");
+    aggregator.add(record({ model: "example-preview", dedupeKey: "copy-2" }), "/home/b/.claude");
+    aggregator.addTurnThroughput(
+      {
+        provider: "claude",
+        model: "example-preview",
+        timestampMs: Date.parse("2026-08-07T12:00:00Z"),
+        throughput: {
+          prefillTokens: 2000,
+          prefillDurationMs: 1000,
+          decodeTokens: 100,
+          decodeDurationMs: 2000,
+          timingSource: "native",
+        },
+      },
+      "/home/a/.claude",
+    );
+    aggregator.addTurnThroughput(
+      {
+        provider: "codex",
+        model: "gpt-5.4",
+        timestampMs: Date.parse("2026-08-07T13:00:00Z"),
+        throughput: {
+          prefillTokens: 4000,
+          prefillDurationMs: 500,
+          decodeTokens: 250,
+          decodeDurationMs: 2500,
+          timingSource: "observed",
+        },
+      },
+      "/home/a/.codex",
+    );
+
+    const result = aggregator.finish();
+    const claudeBuckets = result.buckets.filter((entry) => entry.provider === "claude");
+    expect(claudeBuckets).toHaveLength(2);
+    expect(claudeBuckets.filter((entry) => entry.throughput !== undefined)).toHaveLength(1);
+    expect(claudeBuckets[0]?.throughput).toEqual({
+      prefillTokens: 2000,
+      prefillDurationMs: 1000,
+      decodeTokens: 100,
+      decodeDurationMs: 2000,
+      timedRecords: 1,
+    });
+
+    const codexBucket = result.buckets.find((entry) => entry.provider === "codex");
+    expect(codexBucket?.sourcePath).toBe("/home/a/.codex");
+    expect(codexBucket?.records).toBe(0);
+    expect(codexBucket?.throughput).toEqual({
+      prefillTokens: 4000,
+      prefillDurationMs: 500,
+      decodeTokens: 250,
+      decodeDurationMs: 2500,
+      timedRecords: 1,
+    });
+  });
 });
 
 describe("resolveModelAliases", () => {

@@ -6,8 +6,16 @@ import {
   type UsageSource,
   type UsageSourceFingerprint,
   type UsageSummary,
+  type UsageThroughputTotals,
   type UsageTokenTotals,
 } from "@t3tools/contracts";
+import {
+  addUsageThroughput,
+  createMutableUsageThroughput,
+  EMPTY_USAGE_THROUGHPUT,
+  snapshotUsageThroughput,
+  type MutableUsageThroughput,
+} from "./tokenThroughput.ts";
 
 export interface EnvironmentUsage {
   readonly environmentId: EnvironmentId;
@@ -23,6 +31,7 @@ export interface ProviderTotals {
   readonly sessions: number;
   readonly costShare: number;
   readonly tokenShare: number;
+  readonly throughput?: UsageThroughputTotals;
 }
 
 export interface ModelTotals {
@@ -36,6 +45,7 @@ export interface ModelTotals {
   readonly unpricedTokens: number;
   readonly costShare: number;
   readonly tokenShare: number;
+  readonly throughput?: UsageThroughputTotals;
 }
 
 /** When every record lacks rates, costUsd is unknown and must not be displayed as a dollar figure. */
@@ -43,11 +53,18 @@ export function isModelCostUnknown(model: ModelTotals): boolean {
   return model.records > 0 && model.unpricedRecords >= model.records;
 }
 
+interface PeriodProviderTotals {
+  readonly costUsd: number;
+  readonly totalTokens: number;
+  readonly throughput?: UsageThroughputTotals;
+}
+
 export interface DailyTotals {
   readonly day: string;
   readonly costUsd: number;
   readonly totalTokens: number;
-  readonly byProvider: ReadonlyMap<UsageProviderKind, { costUsd: number; totalTokens: number }>;
+  readonly throughput?: UsageThroughputTotals;
+  readonly byProvider: ReadonlyMap<UsageProviderKind, PeriodProviderTotals>;
 }
 
 export interface HourlyTotals {
@@ -55,7 +72,8 @@ export interface HourlyTotals {
   readonly hourStart: string;
   readonly costUsd: number;
   readonly totalTokens: number;
-  readonly byProvider: ReadonlyMap<UsageProviderKind, { costUsd: number; totalTokens: number }>;
+  readonly throughput?: UsageThroughputTotals;
+  readonly byProvider: ReadonlyMap<UsageProviderKind, PeriodProviderTotals>;
 }
 
 export interface CostQuality {
@@ -103,6 +121,7 @@ export interface MergedUsage {
   readonly costQuality: CostQuality;
   readonly categoryCost: CategoryCost;
   readonly speedCost: SpeedCost;
+  readonly throughput: UsageThroughputTotals;
   readonly duplicateSources: readonly string[];
   readonly contributingEnvironments: readonly EnvironmentId[];
   readonly contractMismatches: readonly UsageContractMismatch[];
@@ -321,6 +340,7 @@ const EMPTY_MERGED: MergedUsage = {
   },
   categoryCost: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, unsplit: 0 },
   speedCost: { standard: 0, fast: 0, ultrafast: 0, premium: 0 },
+  throughput: EMPTY_USAGE_THROUGHPUT,
   duplicateSources: [],
   contributingEnvironments: [],
   contractMismatches: [],
@@ -376,10 +396,17 @@ export function mergeUsage(
   let unpricedRecords = 0;
   const categoryCost = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
   const speedCost = { fast: 0, ultrafast: 0, premium: 0 };
+  const totalThroughput = createMutableUsageThroughput();
 
   const providerAccumulator = new Map<
     UsageProviderKind,
-    { costUsd: number; totalTokens: number; records: number; sessions: number }
+    {
+      costUsd: number;
+      totalTokens: number;
+      records: number;
+      sessions: number;
+      throughput: MutableUsageThroughput;
+    }
   >();
   const modelAccumulator = new Map<
     string,
@@ -391,6 +418,7 @@ export function mergeUsage(
       records: number;
       unpricedRecords: number;
       unpricedTokens: number;
+      throughput: MutableUsageThroughput;
     }
   >();
   const dailyAccumulator = new Map<
@@ -398,7 +426,11 @@ export function mergeUsage(
     {
       costUsd: number;
       totalTokens: number;
-      byProvider: Map<UsageProviderKind, { costUsd: number; totalTokens: number }>;
+      throughput: MutableUsageThroughput;
+      byProvider: Map<
+        UsageProviderKind,
+        { costUsd: number; totalTokens: number; throughput: MutableUsageThroughput }
+      >;
     }
   >();
   const hourlyAccumulator = new Map<
@@ -408,7 +440,11 @@ export function mergeUsage(
       hourStart: string;
       costUsd: number;
       totalTokens: number;
-      byProvider: Map<UsageProviderKind, { costUsd: number; totalTokens: number }>;
+      throughput: MutableUsageThroughput;
+      byProvider: Map<
+        UsageProviderKind,
+        { costUsd: number; totalTokens: number; throughput: MutableUsageThroughput }
+      >;
     }
   >();
   const contributingEnvironments: EnvironmentId[] = [];
@@ -431,6 +467,7 @@ export function mergeUsage(
         totalTokens: 0,
         records: 0,
         sessions: 0,
+        throughput: createMutableUsageThroughput(),
       };
       provider.sessions += providerSessions;
       providerAccumulator.set(providerKind, provider);
@@ -458,16 +495,19 @@ export function mergeUsage(
       speedCost.fast += bucket.fastCostUsd ?? 0;
       speedCost.ultrafast += bucket.ultrafastCostUsd ?? 0;
       speedCost.premium += bucket.speedPremiumUsd ?? 0;
+      addUsageThroughput(totalThroughput, bucket.throughput);
 
       const provider = providerAccumulator.get(bucket.provider) ?? {
         costUsd: 0,
         totalTokens: 0,
         records: 0,
         sessions: 0,
+        throughput: createMutableUsageThroughput(),
       };
       provider.costUsd += bucket.costUsd;
       provider.totalTokens += tokens;
       provider.records += bucket.records;
+      addUsageThroughput(provider.throughput, bucket.throughput);
       providerAccumulator.set(bucket.provider, provider);
 
       const modelKey = `${bucket.provider} ${bucket.model}`;
@@ -485,6 +525,7 @@ export function mergeUsage(
         records: 0,
         unpricedRecords: 0,
         unpricedTokens: 0,
+        throughput: createMutableUsageThroughput(),
       };
       model.costUsd += bucket.costUsd;
       model.totalTokens += tokens;
@@ -502,18 +543,29 @@ export function mergeUsage(
       } else if (bucket.records > 0) {
         model.unpricedTokens += (tokens * bucket.unpricedRecords) / bucket.records;
       }
+      addUsageThroughput(model.throughput, bucket.throughput);
       modelAccumulator.set(modelKey, model);
 
       const day = dailyAccumulator.get(bucket.day) ?? {
         costUsd: 0,
         totalTokens: 0,
-        byProvider: new Map<UsageProviderKind, { costUsd: number; totalTokens: number }>(),
+        throughput: createMutableUsageThroughput(),
+        byProvider: new Map<
+          UsageProviderKind,
+          { costUsd: number; totalTokens: number; throughput: MutableUsageThroughput }
+        >(),
       };
       day.costUsd += bucket.costUsd;
       day.totalTokens += tokens;
-      const dayProvider = day.byProvider.get(bucket.provider) ?? { costUsd: 0, totalTokens: 0 };
+      addUsageThroughput(day.throughput, bucket.throughput);
+      const dayProvider = day.byProvider.get(bucket.provider) ?? {
+        costUsd: 0,
+        totalTokens: 0,
+        throughput: createMutableUsageThroughput(),
+      };
       dayProvider.costUsd += bucket.costUsd;
       dayProvider.totalTokens += tokens;
+      addUsageThroughput(dayProvider.throughput, bucket.throughput);
       day.byProvider.set(bucket.provider, dayProvider);
       dailyAccumulator.set(bucket.day, day);
 
@@ -523,16 +575,23 @@ export function mergeUsage(
           hourStart: bucket.hourStart,
           costUsd: 0,
           totalTokens: 0,
-          byProvider: new Map<UsageProviderKind, { costUsd: number; totalTokens: number }>(),
+          throughput: createMutableUsageThroughput(),
+          byProvider: new Map<
+            UsageProviderKind,
+            { costUsd: number; totalTokens: number; throughput: MutableUsageThroughput }
+          >(),
         };
         hour.costUsd += bucket.costUsd;
         hour.totalTokens += tokens;
+        addUsageThroughput(hour.throughput, bucket.throughput);
         const hourProvider = hour.byProvider.get(bucket.provider) ?? {
           costUsd: 0,
           totalTokens: 0,
+          throughput: createMutableUsageThroughput(),
         };
         hourProvider.costUsd += bucket.costUsd;
         hourProvider.totalTokens += tokens;
+        addUsageThroughput(hourProvider.throughput, bucket.throughput);
         hour.byProvider.set(bucket.provider, hourProvider);
         hourlyAccumulator.set(bucket.hourStart, hour);
       }
@@ -550,6 +609,7 @@ export function mergeUsage(
       sessions: totals.sessions,
       costShare: costUsd === 0 ? 0 : totals.costUsd / costUsd,
       tokenShare: totalTokens === 0 ? 0 : totals.totalTokens / totalTokens,
+      throughput: snapshotUsageThroughput(totals.throughput),
     }))
     .sort((a, b) => b.costUsd - a.costUsd);
 
@@ -565,6 +625,7 @@ export function mergeUsage(
       unpricedTokens: totals.unpricedTokens,
       costShare: costUsd === 0 ? 0 : totals.costUsd / costUsd,
       tokenShare: totalTokens === 0 ? 0 : totals.totalTokens / totalTokens,
+      throughput: snapshotUsageThroughput(totals.throughput),
     }))
     .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens);
 
@@ -573,13 +634,39 @@ export function mergeUsage(
       day,
       costUsd: totals.costUsd,
       totalTokens: totals.totalTokens,
-      byProvider: totals.byProvider,
+      throughput: snapshotUsageThroughput(totals.throughput),
+      byProvider: new Map(
+        [...totals.byProvider.entries()].map(([provider, entry]) => [
+          provider,
+          {
+            costUsd: entry.costUsd,
+            totalTokens: entry.totalTokens,
+            throughput: snapshotUsageThroughput(entry.throughput),
+          },
+        ]),
+      ),
     }))
     .sort((a, b) => a.day.localeCompare(b.day));
 
-  const hourly: HourlyTotals[] = [...hourlyAccumulator.values()].sort((a, b) =>
-    a.hourStart.localeCompare(b.hourStart),
-  );
+  const hourly: HourlyTotals[] = [...hourlyAccumulator.values()]
+    .map((totals) => ({
+      day: totals.day,
+      hourStart: totals.hourStart,
+      costUsd: totals.costUsd,
+      totalTokens: totals.totalTokens,
+      throughput: snapshotUsageThroughput(totals.throughput),
+      byProvider: new Map(
+        [...totals.byProvider.entries()].map(([provider, entry]) => [
+          provider,
+          {
+            costUsd: entry.costUsd,
+            totalTokens: entry.totalTokens,
+            throughput: snapshotUsageThroughput(entry.throughput),
+          },
+        ]),
+      ),
+    }))
+    .sort((a, b) => a.hourStart.localeCompare(b.hourStart));
 
   return {
     costUsd,
@@ -617,6 +704,7 @@ export function mergeUsage(
       ...speedCost,
       standard: Math.max(0, costUsd - speedCost.fast - speedCost.ultrafast),
     },
+    throughput: snapshotUsageThroughput(totalThroughput),
     duplicateSources: duplicates,
     contributingEnvironments,
     contractMismatches,

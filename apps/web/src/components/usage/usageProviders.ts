@@ -1,6 +1,7 @@
-import type { UsageProviderKind } from "@t3tools/contracts";
+import type { UsageProviderKind, UsageThroughputTotals } from "@t3tools/contracts";
 
 import { ProviderDriverKind } from "@t3tools/contracts";
+import { computeThroughputRates } from "@t3tools/shared/tokenThroughput";
 
 import type { UsageMetric } from "./usageShortcuts";
 
@@ -56,11 +57,15 @@ export function providersWithUsage(
     readonly provider: UsageProviderKind;
     readonly costUsd: number;
     readonly totalTokens: number;
+    readonly throughput?: UsageThroughputTotals;
   }[],
 ): readonly UsageProviderKind[] {
   const active = new Set(
     totals
-      .filter((entry) => entry.totalTokens > 0 || entry.costUsd > 0)
+      .filter(
+        (entry) =>
+          entry.totalTokens > 0 || entry.costUsd > 0 || (entry.throughput?.timedRecords ?? 0) > 0,
+      )
       .map((entry) => entry.provider),
   );
   return PROVIDER_ORDER.filter((provider) => active.has(provider));
@@ -72,9 +77,18 @@ export function rankProvidersByMetric(
     readonly provider: UsageProviderKind;
     readonly costUsd: number;
     readonly totalTokens: number;
+    readonly throughput?: UsageThroughputTotals;
   }[],
   metric: UsageMetric,
 ): readonly UsageProviderKind[] {
+  if (metric === "speed") {
+    const score = (provider: UsageProviderKind) => {
+      const entry = totals.find((candidate) => candidate.provider === provider);
+      const rates = computeThroughputRates(entry?.throughput);
+      return rates.decodeTokPerSec ?? rates.prefillTokPerSec ?? 0;
+    };
+    return providers.toSorted((left, right) => score(right) - score(left));
+  }
   const field = metric === "cost" ? "costUsd" : "totalTokens";
   const value = (provider: UsageProviderKind) =>
     totals.find((entry) => entry.provider === provider)?.[field] ?? 0;

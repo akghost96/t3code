@@ -1,15 +1,23 @@
 // @effect-diagnostics globalDate:off
 import type {
+  TurnThroughput,
   UsageBucket,
   UsageCategoryCost,
   UsageDay,
   UsageModelFilter,
   UsageModelSelector,
+  UsageProviderKind,
   UsageResolution,
   UsageTokenTotals,
 } from "@t3tools/contracts";
 
 import { EMPTY_TOTALS, type UsageRecord } from "@t3tools/provider-core/server/usage";
+import {
+  addTurnThroughputToUsage,
+  createMutableUsageThroughput,
+  snapshotUsageThroughput,
+  type MutableUsageThroughput,
+} from "@t3tools/shared/tokenThroughput";
 import { cacheSavingsUsd, lookupRate, priceUsage, type RateTable } from "./usagePricing.ts";
 
 // en-CA gives ISO-ordered parts in the requested zone; Date getters are host-local.
@@ -121,13 +129,20 @@ export function resolveModelAliases(
 }
 
 /** Matches original IDs, so an alias cannot pull excluded usage into a kept model. */
-function keepsUsageRecord(filter: UsageModelFilter | undefined, record: UsageRecord): boolean {
+function keepsUsageModel(
+  filter: UsageModelFilter | undefined,
+  provider: UsageProviderKind,
+  rawModel: string,
+): boolean {
   if (filter === undefined) return true;
-  const model = record.model.trim();
+  const model = rawModel.trim();
   const matches = (selector: UsageModelSelector) =>
-    selector.model === model &&
-    (selector.provider === undefined || selector.provider === record.provider);
+    selector.model === model && (selector.provider === undefined || selector.provider === provider);
   return (filter.include?.some(matches) ?? true) && !(filter.exclude?.some(matches) ?? false);
+}
+
+function keepsUsageRecord(filter: UsageModelFilter | undefined, record: UsageRecord): boolean {
+  return keepsUsageModel(filter, record.provider, record.model);
 }
 
 const selectorKey = (selector: UsageModelSelector) =>
@@ -241,6 +256,13 @@ interface Contribution {
 /** Deduplicates across the whole scan; Claude copies records into resumed/forked transcripts. */
 export class UsageAggregator {
   readonly #buckets = new Map<string, MutableBucket>();
+  readonly #throughputByCell = new Map<
+    string,
+    {
+      readonly totals: MutableUsageThroughput;
+      readonly fallbackSourcePath: string | undefined;
+    }
+  >();
   readonly #seen = new Map<string, Contribution>();
   readonly #toDay: (timestampMs: number) => string;
   readonly #hourlyWindow: { readonly sinceTimeMs: number; readonly untilTimeMs: number } | null;
@@ -299,6 +321,51 @@ export class UsageAggregator {
     if (record.dedupeKey === null) this.#accumulate(bucket, record);
     if (record.sessionId.length > 0) bucket.sessions.add(record.sessionId);
     return true;
+  }
+
+  addTurnThroughput(
+    input: {
+      readonly provider: UsageProviderKind;
+      readonly model: string;
+      readonly timestampMs: number;
+      readonly throughput: TurnThroughput;
+    },
+    fallbackSourcePath?: string,
+  ): boolean {
+    if (!keepsUsageModel(this.#options.modelFilter, input.provider, input.model)) return false;
+    if (
+      this.#hourlyWindow !== null &&
+      (input.timestampMs < this.#hourlyWindow.sinceTimeMs ||
+        input.timestampMs >= this.#hourlyWindow.untilTimeMs)
+    ) {
+      return false;
+    }
+    const day = this.#toDay(input.timestampMs);
+    if (
+      this.#hourlyWindow === null &&
+      (day < this.#options.sinceDay || day > this.#options.untilDay)
+    ) {
+      return false;
+    }
+    const hourStart =
+      this.#hourlyWindow === null
+        ? ""
+        : new Date(
+            this.#hourlyWindow.sinceTimeMs +
+              Math.floor((input.timestampMs - this.#hourlyWindow.sinceTimeMs) / HOUR_MS) * HOUR_MS,
+          ).toISOString();
+    const rawModel = input.model.trim();
+    const model = this.#options.modelAliases?.get(rawModel) ?? rawModel;
+    const cellKey = `${day}\u0000${hourStart}\u0000${input.provider}\u0000${model}`;
+    let entry = this.#throughputByCell.get(cellKey);
+    if (entry === undefined) {
+      entry = {
+        totals: createMutableUsageThroughput(),
+        fallbackSourcePath,
+      };
+      this.#throughputByCell.set(cellKey, entry);
+    }
+    return addTurnThroughputToUsage(entry.totals, input.throughput);
   }
 
   #placeInWindow(record: UsageRecord, source: string): MutableBucket | null {
@@ -434,6 +501,15 @@ export class UsageAggregator {
     for (const [key, bucket] of this.#buckets) {
       const [day = "", hourStart = "", provider = "", model = "", sourcePath = ""] =
         key.split("\u0000");
+      const cellKey = `${day}\u0000${hourStart}\u0000${provider}\u0000${model}`;
+      const cellThroughput = this.#throughputByCell.get(cellKey);
+      if (cellThroughput !== undefined) {
+        this.#throughputByCell.delete(cellKey);
+      }
+      const throughput =
+        cellThroughput !== undefined && cellThroughput.totals.timedRecords > 0
+          ? snapshotUsageThroughput(cellThroughput.totals)
+          : undefined;
       const category = bucket.categoryCostUsd;
       const fastCostUsd = roundUsd(bucket.fastCostUsd);
       const ultrafastCostUsd = roundUsd(bucket.ultrafastCostUsd);
@@ -460,6 +536,7 @@ export class UsageAggregator {
         ...(fastCostUsd === 0 ? {} : { fastCostUsd }),
         ...(ultrafastCostUsd === 0 ? {} : { ultrafastCostUsd }),
         ...(speedPremiumUsd === 0 ? {} : { speedPremiumUsd }),
+        ...(throughput === undefined ? {} : { throughput }),
         costSource: resolveCostSource(bucket),
         records: bucket.records,
         unpricedRecords: bucket.unpricedRecords,
@@ -467,6 +544,27 @@ export class UsageAggregator {
         sessions: bucket.sessions.size,
       });
     }
+    for (const [cellKey, entry] of this.#throughputByCell) {
+      if (entry.totals.timedRecords === 0 || entry.fallbackSourcePath === undefined) continue;
+      const [day = "", hourStart = "", provider = "", model = ""] = cellKey.split("\u0000");
+      buckets.push({
+        day: day as UsageDay,
+        ...(hourStart === "" ? {} : { hourStart }),
+        provider: provider as UsageBucket["provider"],
+        model,
+        sourcePath: entry.fallbackSourcePath,
+        totals: { ...EMPTY_TOTALS },
+        costUsd: 0,
+        cacheSavingsUsd: 0,
+        throughput: snapshotUsageThroughput(entry.totals),
+        costSource: "modelPriced",
+        records: 0,
+        unpricedRecords: 0,
+        unpricedTokens: 0,
+        sessions: 0,
+      });
+    }
+    this.#throughputByCell.clear();
     buckets.sort(
       (a, b) =>
         a.day.localeCompare(b.day) ||

@@ -14,6 +14,8 @@ import {
   paceRemainingPercent,
   remainingPercent,
 } from "@t3tools/shared/usageLimits";
+import { formatDuration as formatTimingDuration } from "@t3tools/shared/orchestrationTimingCopy";
+import { computeThroughputRates, formatTokensPerSecond } from "@t3tools/shared/tokenThroughput";
 import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 import { Link } from "@tanstack/react-router";
 import { msg, useGT, useLocale, useMessages } from "gt-react";
@@ -23,6 +25,7 @@ import { usePrimarySettings } from "../../hooks/useSettings";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { useEnvironmentScope } from "../../state/session";
 import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
+import type { ThreadThroughputSummary } from "@t3tools/client-runtime/state/turn-throughput";
 import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
@@ -178,7 +181,13 @@ function UsageAccessRow({
 }
 
 /** The thread's context window. The bar fills as context is used; the tick marks auto-compaction. */
-export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowSnapshot }) {
+export function ThreadDetailsContext({
+  usage,
+  throughput = null,
+}: {
+  readonly usage: ContextWindowSnapshot;
+  readonly throughput?: ThreadThroughputSummary | null;
+}) {
   const maxTokens = usage.maxTokens != null && usage.maxTokens > 0 ? usage.maxTokens : null;
   const used =
     maxTokens !== null && usage.usedPercentage !== null
@@ -193,6 +202,7 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
   const m = useMessages();
   const locale = useLocale();
   const usedTokens = formatContextWindowTokens(usage.usedTokens);
+  const latestRates = computeThroughputRates(throughput?.latest ?? throughput?.session);
   return (
     <ThreadDetailsSection
       headingId="thread-details-context-heading"
@@ -236,9 +246,136 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
                   {formatContextWindowCompactionMessage(threshold, m)}
                 </span>
               ) : null}
+              {latestRates.prefillTokPerSec !== null ? (
+                <span className="text-muted-foreground">
+                  {gt("Prefill: {rate}", {
+                    rate: formatTokensPerSecond(latestRates.prefillTokPerSec),
+                  })}
+                </span>
+              ) : null}
+              {latestRates.decodeTokPerSec !== null ? (
+                <span className="text-muted-foreground">
+                  {gt("Decode: {rate}", {
+                    rate: formatTokensPerSecond(latestRates.decodeTokPerSec),
+                  })}
+                </span>
+              ) : null}
             </>
           }
         />
+      </div>
+    </ThreadDetailsSection>
+  );
+}
+
+/** The thread's latest and session-average prefill & decode throughput. */
+export function ThreadDetailsThroughput({
+  summary,
+}: {
+  readonly summary: ThreadThroughputSummary;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const locale = useLocale();
+  const latestRates = computeThroughputRates(summary.latest);
+  const sessionRates = computeThroughputRates(summary.session);
+  const prefillRate = latestRates.prefillTokPerSec ?? sessionRates.prefillTokPerSec;
+  const decodeRate = latestRates.decodeTokPerSec ?? sessionRates.decodeTokPerSec;
+
+  if (prefillRate === null && decodeRate === null) return null;
+
+  const latest = summary.latest;
+  const session = summary.session;
+  const timingNote =
+    latest?.timingSource === "native"
+      ? gt("Provider-reported timing")
+      : latest?.timingSource === "observed"
+        ? gt("Observed stream timing")
+        : null;
+
+  return (
+    <ThreadDetailsSection
+      headingId="thread-details-throughput-heading"
+      title={gt("Token throughput")}
+      showHeading={false}
+    >
+      <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
+        {prefillRate !== null ? (
+          <UsageRow
+            label={gt("Prefill", { $context: "prefill token throughput row label" })}
+            fill={null}
+            tone={null}
+            value={formatTokensPerSecond(prefillRate)}
+            opensUsage
+            tooltip={
+              <>
+                <span className="text-foreground">
+                  {gt("Prefill: {rate}", { rate: formatTokensPerSecond(prefillRate) })}
+                </span>
+                {latestRates.prefillTokPerSec !== null &&
+                latest?.prefillTokens !== undefined &&
+                latest.prefillDurationMs !== undefined ? (
+                  <span className="text-muted-foreground">
+                    {gt("Latest turn: {tokens} tokens in {duration}", {
+                      tokens: latest.prefillTokens.toLocaleString(locale),
+                      duration: formatTimingDuration(latest.prefillDurationMs, m),
+                    })}
+                  </span>
+                ) : null}
+                {summary.timedTurnCount > 1 &&
+                sessionRates.prefillTokPerSec !== null &&
+                session?.prefillTokens !== undefined &&
+                session.prefillDurationMs !== undefined ? (
+                  <span className="text-muted-foreground">
+                    {gt("Thread avg ({turns} turns): {rate}", {
+                      turns: summary.timedTurnCount,
+                      rate: formatTokensPerSecond(sessionRates.prefillTokPerSec),
+                    })}
+                  </span>
+                ) : null}
+                {timingNote ? <span className="text-muted-foreground">{timingNote}</span> : null}
+              </>
+            }
+          />
+        ) : null}
+        {decodeRate !== null ? (
+          <UsageRow
+            label={gt("Decode", { $context: "decode token throughput row label" })}
+            fill={null}
+            tone={null}
+            value={formatTokensPerSecond(decodeRate)}
+            opensUsage
+            tooltip={
+              <>
+                <span className="text-foreground">
+                  {gt("Decode: {rate}", { rate: formatTokensPerSecond(decodeRate) })}
+                </span>
+                {latestRates.decodeTokPerSec !== null &&
+                latest?.decodeTokens !== undefined &&
+                latest.decodeDurationMs !== undefined ? (
+                  <span className="text-muted-foreground">
+                    {gt("Latest turn: {tokens} tokens in {duration}", {
+                      tokens: latest.decodeTokens.toLocaleString(locale),
+                      duration: formatTimingDuration(latest.decodeDurationMs, m),
+                    })}
+                  </span>
+                ) : null}
+                {summary.timedTurnCount > 1 &&
+                sessionRates.decodeTokPerSec !== null &&
+                session?.decodeTokens !== undefined &&
+                session.decodeDurationMs !== undefined ? (
+                  <span className="text-muted-foreground">
+                    {gt("Thread avg ({turns} turns): {rate}", {
+                      turns: summary.timedTurnCount,
+                      rate: formatTokensPerSecond(sessionRates.decodeTokPerSec),
+                    })}
+                  </span>
+                ) : null}
+                {timingNote ? <span className="text-muted-foreground">{timingNote}</span> : null}
+              </>
+            }
+          />
+        ) : null}
       </div>
     </ThreadDetailsSection>
   );

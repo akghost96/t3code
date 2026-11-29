@@ -1,4 +1,5 @@
 import { T, useGT, useLocale, Var } from "gt-react";
+import { computeThroughputRates, formatTokensPerSecond } from "@t3tools/shared/tokenThroughput";
 import { formatPercent, formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
 import { isModelCostUnknown, type ModelTotals } from "@t3tools/shared/usageMerge";
 
@@ -60,6 +61,7 @@ export function UsageModelDialog({
   const costUnknown = isModelCostUnknown(model);
   const hitRate = cacheHitRate(model);
   const perMillion = costPerMillionTokens(model);
+  const rates = computeThroughputRates(model.throughput);
   const stats = [
     { label: gt("Cost"), value: costUnknown ? gt("Unpriced") : formatUsd(model.costUsd, locale) },
     { label: gt("Tokens"), value: formatTokens(model.totalTokens) },
@@ -67,6 +69,18 @@ export function UsageModelDialog({
       ? null
       : { label: gt("Per 1M tokens"), value: formatUsd(perMillion, locale) },
     hitRate === null ? null : { label: gt("Cache hit"), value: formatPercent(hitRate) },
+    rates.prefillTokPerSec === null
+      ? null
+      : {
+          label: gt("Prefill", { $context: "prefill token throughput stat label" }),
+          value: formatTokensPerSecond(rates.prefillTokPerSec),
+        },
+    rates.decodeTokPerSec === null
+      ? null
+      : {
+          label: gt("Decode", { $context: "decode token throughput stat label" }),
+          value: formatTokensPerSecond(rates.decodeTokPerSec),
+        },
   ].filter((stat) => stat !== null);
 
   return (
@@ -95,11 +109,13 @@ export function UsageModelDialog({
         </DialogHeader>
         <DialogPanel>
           <div className="flex flex-col gap-8">
-            <dl className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4">
+            <dl className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-3 lg:grid-cols-4">
               {stats.map((stat) => (
                 <div key={stat.label} className="flex min-w-0 flex-col gap-0.5">
                   <dt className="text-xs text-muted-foreground">{stat.label}</dt>
-                  <dd className="text-2xl font-semibold text-foreground">{stat.value}</dd>
+                  <dd className="text-2xl font-semibold tabular-nums text-foreground">
+                    {stat.value}
+                  </dd>
                 </div>
               ))}
             </dl>
@@ -111,7 +127,7 @@ export function UsageModelDialog({
               daily={usage.daily}
               hours={chartWindow.hours}
               hourly={usage.hourly}
-              metric={costUnknown ? "tokens" : metric}
+              metric={metric === "cost" && costUnknown ? "tokens" : metric}
               referenceTime={chartWindow.referenceTime}
               resolution={chartWindow.resolution}
               timeZone={chartWindow.timeZone}
